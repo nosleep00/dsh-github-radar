@@ -110,7 +110,7 @@ describe('rankRepos', () => {
     expect(result.cards).toHaveLength(0)
     const later = rankRepos([candidate('noisy/repo')], {
       ...context,
-      feedback: { dismissed: { 'noisy/repo': NOW - 40 * 86_400_000 }, clicked: {}, stars: {} },
+      feedback: { dismissed: { 'noisy/repo': NOW - 30 * 86_400_000 }, clicked: {}, stars: {} },
     })
     expect(later.cards).toHaveLength(1)
   })

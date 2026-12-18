@@ -108,14 +108,14 @@ describe('GithubClient.search', () => {
     expect(new GithubClient().minIntervalMs).toBe(2_000)
   })
 
-  it('revalidates with the stored etag and treats 304 as notModified', async () => {
+  it('revalidates with the stored etag and replays the exact page on 304', async () => {
     const { client, calls } = clientWith([
       response(200, { items: [repo('a/one')] }, { etag: 'W/"v1"' }),
       response(304, {}),
     ])
     await client.search('redis')
     const second = await client.search('redis')
-    expect(second.kind).toBe('notModified')
+    expect(second).toMatchObject({ kind: 'ok', repos: [{ full_name: 'a/one' }] })
     expect(calls[1].init.headers['if-none-match']).toBe('W/"v1"')
   })
 
@@ -195,4 +195,51 @@ describe('GithubClient.rateLimit', () => {
     expect(result.ok).toBe(false)
     expect(result.message).toContain('401')
   })
+})
+
+it('enforces retry-after across queued searches', async () => {
+  const { client, calls } = clientWith([response(429, {}, { 'retry-after': '30' })])
+  const results = await Promise.all([client.search('redis'), client.search('python')])
+  expect(results.map(r => r.kind)).toEqual(['rateLimited', 'rateLimited'])
+  expect(calls).toHaveLength(1)
+})
+
+it('drops validators on token change and retries an unsolicited 304 once', async () => {
+  const { client, calls } = clientWith([
+    response(200, { items: [repo('old/one')] }, { etag: 'old' }),
+    response(304, {}), response(200, { items: [repo('new/two')] }),
+  ])
+  await client.search('redis')
+  client.setToken('mock-scope')
+  expect(await client.search('redis')).toMatchObject({ kind: 'ok', repos: [{ full_name: 'new/two' }] })
+  expect(calls).toHaveLength(3)
+  for (const call of calls.slice(1)) expect(call.init.headers['if-none-match']).toBeUndefined()
+})
+
+it('does not dispatch queued searches after cancellation', async () => {
+  const { client, calls } = clientWith([response(200, { items: [] })])
+  const ctl = new AbortController()
+  const pending = client.search('redis', { signal: ctl.signal })
+  ctl.abort()
+  expect((await pending).kind).toBe('error')
+  expect(calls).toHaveLength(0)
+})
+
+it('expires old pages and keeps recently validated pages', async () => {
+  const { client, calls } = clientWith([response(200, { items: [] }, { etag: 'page' })])
+  for (let i = 0; i < 40; i++) await client.search('q' + i)
+  await client.search('q0')
+  await client.search('q40')
+  await client.search('q1')
+  expect(calls[40].init.headers['if-none-match']).toBe('page')
+  expect(calls[42].init.headers['if-none-match']).toBeUndefined()
+})
+
+it('keeps non-public repository metadata out of recommendation and summary inputs', async () => {
+  const { client } = clientWith([response(200, { items: [
+    { ...repo('a/private'), private: true },
+    { ...repo('b/internal'), visibility: 'internal' },
+    { ...repo('c/public'), visibility: 'public' },
+  ] })])
+  expect(await client.search('redis')).toMatchObject({ kind: 'ok', repos: [{ full_name: 'c/public' }] })
 })

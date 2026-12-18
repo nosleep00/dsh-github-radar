@@ -14,11 +14,11 @@ import { join } from 'node:path';
 
 const offline = process.argv.includes('--offline');
 
-if (offline) {
-  // 离线模式也要有独立的 DSH_HOME，避免污染真实缓存
-  process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'radar-probe-'));
-} else {
-  process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'radar-probe-'));
+process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'radar-probe-'));
+let dispatched = 0
+if (offline) globalThis.fetch = async () => {
+  dispatched++
+  throw new Error('unexpected network request')
 }
 
 const { default: hostModule } = { default: await import('../dist/host/index.js') };
@@ -134,7 +134,7 @@ const ctx = {
   },
 };
 
-apply(ctx, {});
+apply(ctx, { allowNetwork: !offline, manualSearch: false });
 
 console.log('\nroutes:', [...routes.keys()].join(', '));
 
@@ -240,15 +240,18 @@ if (offline) {
   const saved = await call('POST', '/radar/settings', { minStars: 77, chineseOnly: true })
   console.log('POST /radar/settings ->', saved.status, JSON.stringify(saved.payload))
   console.log('configEditor edit calls ->', JSON.stringify(editorCalls))
-  for (const dispose of disposers) dispose();
-  process.exit(0);
 }
 
 const badState = await call('GET', '/radar/state');
 console.log('GET /radar/state (no sessionId) ->', badState.status, JSON.stringify(badState.payload));
 
 if (offline) {
-  console.log('\n--offline: 跳过真实网络请求');
+  const replay = await call('GET', '/radar/state?sessionId=probe-session')
+  const check = await call('POST', '/radar/token-check', {})
+  if (dispatched || badState.status !== 400 || replay.payload?.status !== 'offline' || check.payload?.ok !== false) {
+    throw new Error('offline or session guard failed')
+  }
+  console.log('offline build checks passed');
   for (const dispose of disposers) dispose();
   process.exit(0);
 }

@@ -64,6 +64,9 @@ const CJK_STOPWORDS = new Set([
 ]);
 /** Terms that reliably find repositories on GitHub. */
 const TECH_HINTS = new Set([
+    ...Object.values(CN_TECH_MAP), 'scrapy', 'requests', 'axios', 'express', 'spring',
+    'go', 'c', 'c++', 'c#', 'r', 'scala', 'dart', 'lua', 'shell', 'html', 'css',
+    'next.js', 'node.js', 'tailwindcss', 'angular', 'graphql', 'pdf', 'json', 'sql',
     'docker', 'kubernetes', 'k8s', 'python', 'typescript', 'javascript', 'rust',
     'golang', 'java', 'kotlin', 'swift', 'ruby', 'php', 'react', 'vue',
     'svelte', 'nextjs', 'nuxt', 'node', 'deno', 'bun', 'pnpm', 'npm', 'yarn',
@@ -158,6 +161,8 @@ function isNoise(token) {
 /** Drop fenced code blocks, URLs, absolute paths and long digests. */
 export function stripNoise(text) {
     return text
+        .replace(/[^\s@]+@[^\s@]+/g, ' ')
+        .replace(/\b[A-Za-z0-9_-]{32,}\b/g, ' ')
         .replace(/```[\s\S]*?```/g, ' ')
         .replace(/~~~[\s\S]*?~~~/g, ' ')
         .replace(/https?:\/\/\S+/g, ' ')
@@ -369,4 +374,12 @@ export function signalHash(signal) {
         error: signal.errorText ?? '',
         languages: [...signal.languages].sort(),
     }));
+}
+export function isPublicTerm(term) {
+    return TECH_HINTS.has(term.trim().toLowerCase());
+}
+/** Only explicitly entered short terms can be offered for manual confirmation. */
+export function isPreviewTerm(term) {
+    return /^[\p{L}\d+#-]+(?: [\p{L}\d+#-]+){0,4}$/u.test(term) &&
+        term.length <= 60 && !/[A-Za-z0-9-]{24,}/.test(term);
 }

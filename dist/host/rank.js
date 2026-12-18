@@ -23,7 +23,7 @@ export function isChineseProject(repo) {
 }
 /** True when the repository is inside the 30-day dismissal window. */
 export function isDismissed(fullName, feedback, now = Date.now()) {
-    const at = feedback.dismissed[fullName];
+    const at = feedback.dismissed[fullName.toLowerCase()] ?? feedback.dismissed[fullName];
     if (typeof at !== 'number')
         return false;
     return now - at < DISMISS_MS;

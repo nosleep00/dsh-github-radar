@@ -2,22 +2,21 @@
  * The GitHub half (S10, S17).
  *
  * One global single-flight queue (concurrency 1, minimum interval between
- * requests), ETag revalidation, rate-limit accounting and the four failure
- * paths the panel knows about: ok / notModified / rateLimited / error.
+ * requests), ETag revalidation, rate-limit accounting and the response
+ * paths the panel knows about: ok / rateLimited / error.
  */
 import type { GitHubRepo, RadarQuota } from './types.js'
 
 export const DEFAULT_BASE_URL = 'https://api.github.com'
-export const USER_AGENT = 'dsh-github-radar/0.1.0'
+export const USER_AGENT = 'dsh-github-radar/0.1.1'
 const PER_PAGE = 20
 const ANON_INTERVAL_MS = 2_000
 const TOKEN_INTERVAL_MS = 1_000
 const MIN_RETRY_MS = 1_000
-const MAX_RETRY_MS = 15 * 60_000
+const MAX_RETRY_MS = 2_147_480_000
 
 export type SearchOutcome =
   | { kind: 'ok'; repos: GitHubRepo[]; quota?: RadarQuota; etag?: string }
-  | { kind: 'notModified'; quota?: RadarQuota }
   | { kind: 'rateLimited'; retryAfterMs: number; quota?: RadarQuota; message: string }
   | { kind: 'error'; message: string; status?: number }
 
@@ -106,7 +105,9 @@ export async function createProxyDispatcher(
 export class GithubClient {
   private chain: Promise<unknown> = Promise.resolve()
   private lastStart = 0
-  private readonly etags = new Map<string, string>()
+  private readonly pages = new Map<string, { etag: string; repos: GitHubRepo[] }>()
+  private retryAt = 0
+  private epoch = 0
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly fetchImpl: typeof fetch
@@ -130,7 +131,16 @@ export class GithubClient {
 
   /** Swap the token without rebuilding the queue. */
   setToken(token: string): void {
+    if (this.token !== token.trim()) {
+      this.clearPages()
+      this.quota = undefined
+    }
     this.token = (token ?? '').trim()
+  }
+
+  clearPages(): void {
+    this.pages.clear()
+    this.epoch++
   }
 
   hasToken(): boolean {
@@ -152,8 +162,9 @@ export class GithubClient {
     return this.quota
   }
 
-  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+  private enqueue<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const run = this.chain.then(async () => {
+      if (signal?.aborted) return task()
       const wait = this.lastStart + this.minIntervalMs - this.now()
       if (wait > 0) await this.sleep(wait)
       this.lastStart = this.now()
@@ -181,25 +192,31 @@ export class GithubClient {
   /** `GET /search/repositories` for one query. */
   async search(
     query: string,
-    options: { signal?: AbortSignal; page?: number } = {},
+    options: { signal?: AbortSignal; page?: number; reserveRetry?: () => boolean } = {},
   ): Promise<SearchOutcome> {
     const trimmed = query.trim()
     if (trimmed === '') return { kind: 'error', message: '空查询' }
     const page = Number.isFinite(options.page) ? Math.max(1, Math.floor(options.page as number)) : 1
-    return this.enqueue(() => this.searchOnce(trimmed, options.signal, true, page))
+    const epoch = this.epoch
+    return this.enqueue(() => this.searchOnce(trimmed, options.signal, options.reserveRetry ?? (() => true), page, epoch), options.signal)
   }
 
   private async searchOnce(
     query: string,
     signal: AbortSignal | undefined,
-    allowRetry: boolean,
-    page = 1,
+    reserveRetry: (() => boolean) | undefined,
+    page: number,
+    epoch: number,
   ): Promise<SearchOutcome> {
+    const cancelled = () => signal?.aborted || epoch !== this.epoch
+    if (cancelled()) return { kind: 'error', message: '请求已取消' }
+    const wait = this.retryAt - this.now()
+    if (wait > 0) return { kind: 'rateLimited', retryAfterMs: wait, message: 'GitHub 限速' }
     const pageParam = page > 1 ? `&page=${page}` : ''
     const url = `${this.baseUrl}/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=${PER_PAGE}${pageParam}`
     // Page 2 has its own ETag: reusing page 1's validator would hand back 304.
-    const etagKey = page > 1 ? `${query}\u0000p${page}` : query
-    const etag = this.etags.get(etagKey)
+    const cached = this.pages.get(url)
+    const etag = cached?.etag
     const init: Record<string, unknown> = {
       method: 'GET',
       headers: this.headers(etag === undefined ? {} : { 'if-none-match': etag }),
@@ -215,29 +232,44 @@ export class GithubClient {
       return { kind: 'error', message: `网络请求失败：${message}` }
     }
 
+    if (cancelled()) return { kind: 'error', message: '请求已取消' }
     const status = typeof (response as { status?: unknown }).status === 'number'
       ? (response as { status: number }).status
       : 0
     const quota = parseQuota(response, this.now())
     if (quota !== undefined) this.quota = quota
 
-    if (status === 304) return { kind: 'notModified', ...(quota === undefined ? {} : { quota }) }
+    if (quota?.remaining === 0) this.retryAt = quota.resetAt * 1000
+    if (status === 304) {
+      if (!cached) {
+        if (reserveRetry?.()) {
+          await this.sleep(this.minIntervalMs)
+          this.lastStart = this.now()
+          return this.searchOnce(query, signal, undefined, page, epoch)
+        }
+        return { kind: 'error', message: 'GitHub 返回 304 但本地没有对应数据', status }
+      }
+      this.pages.delete(url)
+      this.pages.set(url, cached)
+      return { kind: 'ok', repos: cached.repos, etag: cached.etag, quota }
+    }
 
     if (status === 403 || status === 429) {
+      this.retryAt = Math.max(this.retryAt, this.now() + retryAfterMs(response, quota, this.now()))
       const resetHint = quota === undefined ? '' : `（额度 ${Math.max(0, quota.remaining)}/${quota.limit}）`
       return {
         kind: 'rateLimited',
-        retryAfterMs: retryAfterMs(response, quota, this.now()),
+        retryAfterMs: this.retryAt - this.now(),
         message: `GitHub 限速${resetHint}`,
         ...(quota === undefined ? {} : { quota }),
       }
     }
 
     if (status >= 500) {
-      if (allowRetry) {
-        await this.sleep(1_000)
+      if (reserveRetry?.()) {
+        await this.sleep(Math.max(1_000, this.minIntervalMs))
         this.lastStart = this.now()
-        return this.searchOnce(query, signal, false, page)
+        return this.searchOnce(query, signal, undefined, page, epoch)
       }
       return { kind: 'error', message: `GitHub 服务异常（HTTP ${status}）`, status }
     }
@@ -260,10 +292,16 @@ export class GithubClient {
 
     const items = (payload as { items?: unknown }).items
     const repos = Array.isArray(items)
-      ? (items.filter((item) => item !== null && typeof item === 'object') as GitHubRepo[])
+      ? (items.filter(item => item !== null && typeof item === 'object' &&
+          item.private !== true && (!item.visibility || item.visibility === 'public')) as GitHubRepo[])
       : []
     const newEtag = headerOf(response, 'etag')
-    if (newEtag !== undefined) this.etags.set(etagKey, newEtag)
+    if (cancelled()) return { kind: 'error', message: '请求已取消' }
+    this.pages.delete(url)
+    if (newEtag) {
+      this.pages.set(url, { etag: newEtag, repos })
+      if (this.pages.size > 40) this.pages.delete(this.pages.keys().next().value!)
+    }
     return { kind: 'ok', repos, ...(quota === undefined ? {} : { quota }), ...(newEtag === undefined ? {} : { etag: newEtag }) }
   }
 
@@ -281,9 +319,10 @@ export class GithubClient {
   }
 
   /** `GET /rate_limit` — used by the settings page's 「测试连接」 button. */
-  async rateLimit(): Promise<{ ok: boolean; quota?: RadarQuota; message?: string }> {
+  async rateLimit(signal?: AbortSignal): Promise<{ ok: boolean; quota?: RadarQuota; message?: string }> {
     return this.enqueue(async () => {
-      const init: Record<string, unknown> = { method: 'GET', headers: this.headers() }
+      if (signal?.aborted) return { ok: false }
+      const init: Record<string, unknown> = { signal, method: 'GET', headers: this.headers() }
       if (this.dispatcher !== undefined) init.dispatcher = this.dispatcher
       try {
         const response = (await this.fetchImpl(`${this.baseUrl}/rate_limit`, init as RequestInit)) as {

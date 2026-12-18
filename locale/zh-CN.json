@@ -14,7 +14,7 @@
   "radar.loading.hint": "首次刷新大约需要 2–4 秒；之后会从本地缓存秒开",
   "radar.loading.title": "正在从 GitHub 找相关项目",
   "radar.offline": "连不上 GitHub",
-  "radar.privacy": "面板只会读取当前会话的文字摘要，不会上传你的代码或聊天记录。",
+  "radar.privacy": "搜索会向 GitHub 发送查询词。AI 摘要仅使用公开仓库信息。",
   "radar.quota": "额度 {remaining}/{limit} 每分钟",
   "radar.quota.none": "额度未知",
   "radar.quota.token": "令牌额度 {remaining}/{limit} 每分钟",
@@ -30,7 +30,7 @@
   "radar.why.keyword": "因为你在会话里提到「{x}」",
   "radar.why.language": "因为你最近在用 {x}",
   "setting.allowNetwork": "允许联网",
-  "setting.allowNetwork.hint": "关掉后只读本地缓存，不会再请求 GitHub。",
+  "setting.allowNetwork.hint": "关闭后仅使用本地缓存，暂停搜索、连接测试和 AI 摘要。",
   "setting.cancel": "关闭",
   "setting.chineseOnly": "只看中文项目",
   "setting.chineseOnly.hint": "只保留中文社区维护或有中文说明的项目，范围会明显变小。",
@@ -65,5 +65,14 @@
   "radar.ask.failed": "没能写入输入框，请手动复制项目地址",
   "radar.ask.full": "输入框里已有内容，先发出去或清空再试",
   "radar.trending.chip": "近期热门",
-  "radar.trending.hint": "会话里还没有足够的线索，先看最近热门的项目；点 ⟳ 换一批，或「＋ 加关键词」按你的方向找"
+  "radar.trending.hint": "会话里还没有足够的线索，先看最近热门的项目；点 ⟳ 换一批，或「＋ 加关键词」按你的方向找",
+  "radar.preview": "确认搜索 GitHub",
+  "radar.wait": "请先打开一个会话。",
+  "radar.unsaved": "更改仅在本次运行有效，无法写入本地文件。",
+  "setting.manualSearch": "搜索前确认",
+  "setting.manualSearch.hint": "关闭后自动搜索已识别的公开技术词。自定义未知词仍需确认。",
+  "setting.clear": "清除本地数据",
+  "setting.confirmClear": "再次点击确认清除",
+  "setting.cleared": "已清除",
+  "setting.clearHint": "清除所有会话的推荐缓存、摘要、点击、屏蔽与手动信号。保留设置和诊断文件。"
 }

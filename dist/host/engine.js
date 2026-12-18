@@ -1,10 +1,9 @@
-import { buildQueries, buildTrendingQueries, queryHash, trendingHash, } from './query.js';
-import { rankRepos } from './rank.js';
-import { extractSignal, isSignalEmpty, signalHash, } from './signals.js';
+import { buildQueries, buildTrendingQueries, queryHash, publicErrorTerms, trendingHash, } from './query.js';
+import { isDismissed, rankRepos } from './rank.js';
+import { extractSignal, isSignalEmpty, isPublicTerm, isPreviewTerm, signalHash, } from './signals.js';
 const CACHE_FRESH_MS = 30 * 60_000;
 const MAX_QUERIES = 3;
 const MAX_CANDIDATES = 60;
-const RETRY_AFTER_DEFAULT_MS = 60_000;
 /** Search pages stay cheap, but anonymous quota is 10/min — five is plenty. */
 const TREND_MAX_PAGE = 5;
 function idleState() {
@@ -13,7 +12,7 @@ function idleState() {
 export class RadarEngine {
     deps;
     sessions = new Map();
-    feedbackCache;
+    retryAt = 0;
     /** sessionId -> hand-edited keywords/error, hydrated from signals.json. */
     overrides;
     disposed = false;
@@ -43,11 +42,7 @@ export class RadarEngine {
     /** Stop all timers (plugin unload). */
     dispose() {
         this.disposed = true;
-        for (const entry of this.sessions.values()) {
-            if (entry.autoRetry !== undefined)
-                this.clearTimer(entry.autoRetry);
-            entry.autoRetry = undefined;
-        }
+        this.invalidate();
         this.sessions.clear();
     }
     entry(sessionId) {
@@ -58,13 +53,13 @@ export class RadarEngine {
         this.sessions.set(sessionId, created);
         return created;
     }
-    /** The current state. Triggers a background refresh when it is stale. */
+    /** Await the local preview or the current refresh so no stale preview is returned. */
     async get(sessionId) {
         if (sessionId.trim() === '')
             return idleState();
         const entry = this.entry(sessionId);
         if (entry.inflight !== undefined)
-            return entry.state;
+            return entry.inflight;
         const settings = this.deps.settings();
         const key = await this.keyFor(sessionId, settings);
         const stale = entry.state.status === 'idle' ||
@@ -72,27 +67,31 @@ export class RadarEngine {
             this.now() - entry.lastAt >= settings.refreshDebounceMs ||
             entry.state.status === 'rateLimited' ||
             entry.state.status === 'error';
-        if (stale) {
-            void this.refresh(sessionId, false).catch((error) => {
-                this.log(`后台刷新失败：${error instanceof Error ? error.message : String(error)}`);
-            });
-        }
-        return entry.state;
+        return stale ? this.refresh(sessionId) : entry.state;
+    }
+    plan(signal, override, settings) {
+        const trending = isSignalEmpty(signal) && !override && !signal.filtered;
+        const terms = signal.keywords.filter(term => isPublicTerm(term) || (override?.keywords !== undefined && isPreviewTerm(term)));
+        const keywords = [...new Set([...publicErrorTerms(signal.errorText), ...terms])];
+        const safe = { ...signal, keywords, errorText: undefined };
+        const options = this.queryOptions(settings);
+        const trendOptions = this.trendingOptions(settings);
+        const queries = trending ? buildTrendingQueries(trendOptions) : buildQueries(safe, options);
+        const hash = trending ? trendingHash(trendOptions) : queryHash(safe, options);
+        return {
+            trending, safe, options, queries, hash,
+            confirm: settings.manualSearch || terms.some(term => !isPublicTerm(term)),
+            key: [trending ? 'trend' : 'query', hash, signalHash(signal), settings.allowNetwork,
+                settings.manualSearch, settings.enableAiSummary, settings.maxCards].join(':'),
+        };
     }
     keyFor(sessionId, settings) {
-        return this.signalFor(sessionId, settings).then(({ signal }) => {
-            // No usable signal: the fallback batch is keyed by the day instead of by
-            // keywords, so it refreshes at most once a day and never thrashes.
-            if (isSignalEmpty(signal))
-                return `trend:${trendingHash(this.trendingOptions(settings))}`;
-            const options = this.queryOptions(settings);
-            return `${queryHash(signal, options)}:${signalHash(signal)}`;
-        });
+        return this.signalFor(sessionId, settings).then(({ signal, override }) => this.plan(signal, override, settings).key);
     }
     trendingOptions(settings) {
         return {
             minStars: settings.minStars,
-            languages: settings.languages,
+            languages: settings.languages.filter(isPublicTerm),
             chineseOnly: settings.chineseOnly,
             now: this.now(),
         };
@@ -106,9 +105,13 @@ export class RadarEngine {
     async signalFor(sessionId, settings) {
         const override = (await this.loadOverrides()).get(sessionId);
         const extracted = extractSignal(sessionId, this.deps.getEvents(sessionId), {
-            languages: settings.languages,
+            languages: settings.languages.filter(isPublicTerm),
             now: this.now(),
         });
+        // Unknown auto-extracted identifiers must not become manual terms when editing chips.
+        const blocked = !isSignalEmpty(extracted);
+        extracted.keywords = extracted.keywords.filter(isPublicTerm);
+        extracted.filtered = blocked && isSignalEmpty(extracted);
         if (override === undefined)
             return { signal: extracted, override };
         const signal = { ...extracted, keywords: [...extracted.keywords] };
@@ -134,8 +137,8 @@ export class RadarEngine {
         catch (error) {
             this.log(`读取手动关键词失败：${error instanceof Error ? error.message : String(error)}`);
         }
-        this.overrides = map;
-        return map;
+        this.overrides ??= map;
+        return this.overrides;
     }
     /** The panel-facing keyword/error fields, plus their edited-by-hand flags. */
     signalFields(signal, override) {
@@ -174,10 +177,7 @@ export class RadarEngine {
                 overrides.set(sessionId, next);
         }
         try {
-            const sessions = {};
-            for (const [key, value] of overrides)
-                sessions[key] = value;
-            await this.deps.store.signals.write({ sessions });
+            await this.deps.store.signals.update(() => ({ sessions: Object.fromEntries(overrides) }));
             await this.deps.store.pruneSignals();
         }
         catch (error) {
@@ -193,7 +193,7 @@ export class RadarEngine {
     queryOptions(settings) {
         return {
             minStars: settings.minStars,
-            languages: settings.languages,
+            languages: settings.languages.filter(isPublicTerm),
             chineseOnly: settings.chineseOnly,
             maxQueries: MAX_QUERIES,
         };
@@ -202,21 +202,27 @@ export class RadarEngine {
         this.deps.log?.(message);
     }
     /** Force a new refresh (the panel's ⟳ button). */
-    async refreshNow(sessionId) {
-        return this.refresh(sessionId, true);
+    async refreshNow(sessionId, approved) {
+        return this.refresh(sessionId, true, approved);
     }
     /** A refresh that honours the cache and debounce windows. */
-    async refresh(sessionId, force = false) {
-        if (this.disposed)
+    async refresh(sessionId, force = false, approved) {
+        if (this.disposed || !sessionId.trim())
             return idleState();
         const settings = this.deps.settings();
         const entry = this.entry(sessionId);
         if (!force && entry.inflight !== undefined)
             return entry.inflight;
-        const run = this.runRefresh(sessionId, settings, entry, force).catch((error) => {
-            const message = error instanceof Error ? error.message : String(error);
-            this.log(`刷新异常：${message}`);
-            entry.state = { status: 'error', cards: [], errorMessage: `刷新失败：${message}` };
+        if (entry.autoRetry !== undefined && this.retryAt <= this.now()) {
+            this.clearTimer(entry.autoRetry);
+            entry.autoRetry = undefined;
+        }
+        entry.controller?.abort();
+        const controller = new AbortController();
+        entry.controller = controller;
+        const run = this.runRefresh(sessionId, settings, entry, force, controller.signal, approved).catch(() => {
+            if (!controller.signal.aborted)
+                entry.state = { status: 'error', cards: [], errorMessage: '刷新失败，请重试' };
             return entry.state;
         });
         entry.inflight = run;
@@ -224,20 +230,22 @@ export class RadarEngine {
             return await run;
         }
         finally {
-            entry.inflight = undefined;
+            if (entry.inflight === run)
+                entry.inflight = undefined;
         }
     }
-    async runRefresh(sessionId, settings, entry, force) {
+    async runRefresh(sessionId, settings, entry, force, cancel, approved) {
         const now = this.now();
         const { signal, override } = await this.signalFor(sessionId, settings);
-        const options = this.queryOptions(settings);
-        // An empty signal used to mean an empty panel. A brand-new conversation
-        // has nothing to match yet, and "nothing here" is a dead end for the user,
-        // so the fallback shows what is hot right now instead.
-        const trending = isSignalEmpty(signal);
-        const trendingOptions = this.trendingOptions(settings);
-        const hash = trending ? trendingHash(trendingOptions) : queryHash(signal, options);
-        const key = trending ? `trend:${hash}` : `${hash}:${signalHash(signal)}`;
+        const { trending, safe, options, queries, hash, key, confirm } = this.plan(signal, override, settings);
+        const fields = {
+            ...this.signalFields(signal, override), queries,
+            requiresConfirmation: confirm && settings.allowNetwork,
+            persistenceWarning: !this.deps.store.signals.persisted || !this.deps.store.feedback.persisted,
+        };
+        const approvedCurrent = entry.lastKey === key && entry.state.requiresConfirmation &&
+            JSON.stringify(approved) === JSON.stringify(queries);
+        cancel.throwIfAborted();
         const quota = this.deps.client.lastQuota;
         if (!force &&
             key === entry.lastKey &&
@@ -246,50 +254,60 @@ export class RadarEngine {
             return entry.state;
         }
         const cached = await this.readCache(hash);
+        let feedback = await this.deps.store.feedback.read();
+        cancel.throwIfAborted();
+        const replay = (notice) => ({
+            ...(cached ? this.cachedState(cached, settings, notice, feedback, safe) : { status: 'empty', cards: [], notice }),
+            ...fields,
+        });
+        entry.lastAt = now;
+        entry.lastKey = key;
         if (!settings.allowNetwork) {
-            if (cached !== undefined) {
-                entry.state = this.cachedState(cached, settings, '已关闭联网，显示本地缓存');
-                entry.lastKey = key;
-                entry.lastAt = now;
-                return entry.state;
-            }
-            entry.state = {
-                status: 'offline',
-                cards: [],
-                notice: '已关闭联网，且本地还没有缓存。开启「允许联网」后才能推荐项目。',
-                ...(quota === undefined ? {} : { quota }),
-            };
+            entry.state = cached ? replay('已关闭联网，显示本地缓存') :
+                { ...fields, status: 'offline', cards: [], notice: '已关闭联网，且本地还没有缓存。' };
             return entry.state;
         }
-        if (!force && cached !== undefined && now - cached.at < CACHE_FRESH_MS) {
-            entry.state = this.cachedState(cached, settings, '来自本地缓存');
-            entry.lastKey = key;
-            entry.lastAt = now;
-            // Cached cards still deserve a real Chinese summary: the batch is
-            // memoised in summaries.json, so a warm cache costs one request at most.
-            this.kickL2(sessionId, entry);
+        if (!queries.length) {
+            entry.state = { ...fields, status: 'empty', cards: [], notice: '没有可公开搜索的技术词，请添加关键词。' };
             return entry.state;
         }
-        entry.state = {
-            status: 'loading',
-            cards: [],
-            ...this.signalFields(signal, override),
-            ...(trending ? { trending: true } : {}),
-            ...(quota === undefined ? {} : { quota }),
-        };
-        const queries = trending ? buildTrendingQueries(trendingOptions) : buildQueries(signal, options);
+        if (confirm && !approvedCurrent) {
+            entry.state = replay(approved ? '查询已变化，请重新确认。' : '仅在确认后向 GitHub 发送下列查询。');
+            return entry.state;
+        }
+        if (!force && this.retryAt <= now && cached && now - cached.at < CACHE_FRESH_MS) {
+            entry.state = replay('来自本地缓存');
+            this.kickL2(sessionId, entry, hash, cached.at, cancel);
+            return entry.state;
+        }
+        if (this.retryAt > now) {
+            entry.state = { ...replay('GitHub 限速，请稍后重试'), status: 'rateLimited', retryAfterMs: this.retryAt - now };
+            return entry.state;
+        }
+        entry.state = { ...fields, status: 'loading', cards: [], trending, quota };
         const candidates = new Map();
         let rateLimited;
         let lastError;
         let okCount = 0;
         let networkFailed = false;
+        // Count physical requests, including a transport retry and any lower star floor.
+        let remaining = MAX_QUERIES;
+        const reserve = () => {
+            if (remaining <= 0 || cancel.aborted || !this.deps.settings().allowNetwork)
+                return false;
+            remaining--;
+            return true;
+        };
         // Split out because trending mode can need a second page: `?page=N` is how
         // GitHub serves "the next batch", and the refresh cycle drains page 1.
         const collect = async (page) => {
+            if (trending)
+                remaining = MAX_QUERIES;
             for (const [queryIndex, query] of queries.entries()) {
-                if (candidates.size >= MAX_CANDIDATES)
+                if (candidates.size >= MAX_CANDIDATES || !reserve())
                     break;
-                const outcome = await this.deps.client.search(query, page > 1 ? { page } : undefined);
+                const outcome = await this.deps.client.search(query, { page, signal: cancel, reserveRetry: reserve });
+                cancel.throwIfAborted();
                 if (outcome.kind === 'ok') {
                     okCount += 1;
                     if (outcome.repos.length === 0)
@@ -300,7 +318,7 @@ export class RadarEngine {
                         ? `trending:${queryIndex}`
                         : /in:readme/.test(query)
                             ? 'error'
-                            : errorSourceOf(query, signal);
+                            : errorSourceOf(query, safe);
                     for (const repo of outcome.repos) {
                         if (typeof repo.full_name !== 'string' || repo.full_name === '')
                             continue;
@@ -319,6 +337,7 @@ export class RadarEngine {
                     continue;
                 }
                 if (outcome.kind === 'rateLimited') {
+                    this.retryAt = this.now() + outcome.retryAfterMs;
                     rateLimited = outcome;
                     break;
                 }
@@ -334,14 +353,22 @@ export class RadarEngine {
         // is the honest-but-useless answer there. One relaxed retry gives the small
         // projects a chance without spending the whole per-refresh query budget.
         let relaxed = false;
-        if (okCount > 0 && candidates.size === 0 && signal.keywords.length > 0) {
+        if (!confirm && !rateLimited && okCount > 0 && candidates.size === 0 &&
+            safe.keywords.length > 0 && settings.minStars > 0) {
             const relaxedOptions = { ...options, minStars: 0, maxQueries: 1 };
-            for (const query of buildQueries(signal, relaxedOptions)) {
-                const outcome = await this.deps.client.search(query);
+            for (const query of buildQueries(safe, relaxedOptions)) {
+                if (!reserve())
+                    break;
+                const outcome = await this.deps.client.search(query, { signal: cancel, reserveRetry: reserve });
+                cancel.throwIfAborted();
+                if (outcome.kind === 'rateLimited') {
+                    this.retryAt = this.now() + outcome.retryAfterMs;
+                    rateLimited = outcome;
+                }
                 if (outcome.kind !== 'ok')
                     break;
                 okCount += 1;
-                const source = errorSourceOf(query, signal);
+                const source = errorSourceOf(query, safe);
                 for (const repo of outcome.repos) {
                     if (typeof repo.full_name !== 'string' || repo.full_name === '')
                         continue;
@@ -357,12 +384,13 @@ export class RadarEngine {
             }
             relaxed = candidates.size > 0;
         }
-        if (okCount === 0 && rateLimited !== undefined) {
+        feedback = await this.deps.store.feedback.read();
+        cancel.throwIfAborted();
+        if (candidates.size === 0 && rateLimited !== undefined) {
             const retryAfterMs = Math.max(1_000, rateLimited.retryAfterMs);
             entry.state = {
+                ...replay('GitHub 限速'),
                 status: 'rateLimited',
-                cards: [],
-                ...this.signalFields(signal, override),
                 retryAfterMs,
                 notice: `GitHub 暂时限速，约 ${Math.round(retryAfterMs / 1000)} 秒后重试`,
                 ...(rateLimited.quota === undefined ? {} : { quota: rateLimited.quota }),
@@ -370,12 +398,13 @@ export class RadarEngine {
                     ? { errorMessage: '配置一个只读令牌可以把额度从每分钟 10 次提升到 30 次' }
                     : {}),
             };
-            this.scheduleAutoRetry(sessionId, retryAfterMs);
+            if (!confirm)
+                this.scheduleAutoRetry(sessionId, retryAfterMs);
             return entry.state;
         }
         if (okCount === 0) {
             if (cached !== undefined) {
-                entry.state = this.cachedState(cached, settings, `连不上 GitHub，显示缓存于 ${this.minutesAgo(cached.at)}前的推荐`);
+                entry.state = replay(`连不上 GitHub，显示缓存于 ${this.minutesAgo(cached.at)}前的推荐`);
                 entry.lastKey = key;
                 entry.lastAt = now;
                 entry.state.status = 'offline';
@@ -384,16 +413,16 @@ export class RadarEngine {
             entry.state = {
                 status: networkFailed ? 'offline' : 'error',
                 cards: [],
-                ...this.signalFields(signal, override),
+                ...fields,
                 ...(lastError === undefined ? {} : { errorMessage: lastError }),
                 ...(networkFailed ? { notice: '网络不可用，检查代理或稍后再试' } : {}),
             };
             return entry.state;
         }
-        const feedback = await this.feedback();
+        cancel.throwIfAborted();
         const shownBefore = trending ? (entry.trendShown ?? []) : [];
         const rankNow = (seen, pool) => rankRepos([...pool.values()], {
-            signal,
+            signal: safe,
             settings,
             feedback,
             seen,
@@ -404,7 +433,23 @@ export class RadarEngine {
         // the cards already shown is what turns ⟳ into "the next five", and once
         // page 1 is drained the next page continues the rotation.
         let ranked = rankNow(trending ? shownBefore : entry.seen, candidates);
-        if (trending && ranked.cards.length < settings.maxCards && shownBefore.length > 0) {
+        // Revalidation can return exactly the previous page. Seen is a preference,
+        // unlike a dismissal, so retain eligible cards when the new pool is small.
+        if (!trending && ranked.cards.length < settings.maxCards && entry.seen.length) {
+            const all = rankNow([], candidates);
+            const fresh = new Set(ranked.cards.map(card => card.fullName));
+            const owners = new Set(ranked.cards.map(card => card.fullName.split('/')[0]));
+            for (const card of all.cards) {
+                const owner = card.fullName.split('/')[0];
+                if (ranked.cards.length >= settings.maxCards)
+                    break;
+                if (fresh.has(card.fullName) || owners.has(owner))
+                    continue;
+                ranked.cards.push(card);
+                owners.add(owner);
+            }
+        }
+        if (!rateLimited && trending && ranked.cards.length < settings.maxCards && shownBefore.length > 0) {
             const nextPage = (entry.trendPage ?? 1) + 1;
             if (nextPage <= TREND_MAX_PAGE) {
                 entry.trendPage = nextPage;
@@ -413,6 +458,8 @@ export class RadarEngine {
                 okCount = 0;
                 rateLimited = undefined;
                 await collect(nextPage);
+                feedback = await this.deps.store.feedback.read();
+                cancel.throwIfAborted();
                 if (candidates.size > 0)
                     ranked = rankNow([], candidates);
             }
@@ -422,9 +469,17 @@ export class RadarEngine {
                 entry.trendShown = [];
                 candidates.clear();
                 await collect(1);
+                feedback = await this.deps.store.feedback.read();
+                cancel.throwIfAborted();
                 if (candidates.size > 0)
                     ranked = rankNow([], candidates);
             }
+        }
+        if (trending && !ranked.cards.length && rateLimited) {
+            entry.state = { ...replay('GitHub 限速，暂时保留上一批'), status: 'rateLimited', retryAfterMs: rateLimited.retryAfterMs };
+            if (!confirm)
+                this.scheduleAutoRetry(sessionId, rateLimited.retryAfterMs);
+            return entry.state;
         }
         const quotaNow = this.deps.client.lastQuota;
         const anonymous = settings.githubToken.trim() === '';
@@ -432,7 +487,7 @@ export class RadarEngine {
             status: ranked.cards.length === 0 ? 'empty' : 'ready',
             cards: ranked.cards,
             updatedAt: now,
-            ...this.signalFields(signal, override),
+            ...fields,
             ...(trending ? { trending: true } : {}),
             anonymous,
             ...(quotaNow === undefined ? {} : { quota: quotaNow }),
@@ -469,14 +524,15 @@ export class RadarEngine {
         await this.writeCache({
             at: now,
             queryHash: hash,
-            keywords: signal.keywords,
-            ...(signal.errorText === undefined ? {} : { errorText: signal.errorText }),
+            keywords: safe.keywords,
             cards: ranked.cards,
             ...(trending ? { trending: true } : {}),
             ...(quotaNow === undefined ? {} : { quota: quotaNow }),
-        });
+        }, cancel);
+        if (!cancel.aborted && !this.deps.store.cache.persisted)
+            entry.state.persistenceWarning = true;
         if (settings.enableAiSummary && this.deps.l2 !== undefined && ranked.cards.length > 0) {
-            this.kickL2(sessionId, entry);
+            this.kickL2(sessionId, entry, hash, now, cancel);
         }
         return entry.state;
     }
@@ -484,10 +540,13 @@ export class RadarEngine {
         const minutes = Math.max(0, Math.round((this.now() - at) / 60_000));
         return minutes <= 0 ? '刚刚' : `${minutes} 分钟`;
     }
-    cachedState(cached, settings, notice) {
-        const cards = settings.chineseOnly
-            ? cached.cards.filter((card) => card.zh !== '')
-            : cached.cards;
+    cachedState(cached, settings, notice, feedback, safe) {
+        const sameTerms = JSON.stringify(cached.keywords) === JSON.stringify(safe.keywords);
+        const cards = cached.cards.filter(card => !isDismissed(card.fullName, feedback, this.now()) && !card.archived &&
+            (!settings.chineseOnly || card.zh !== '')).slice(0, settings.maxCards)
+            .map(card => sameTerms || cached.trending ? card : { ...card, why: '来自当前查询的本地缓存' });
+        if (!cards.length && cached.cards.length)
+            notice = '本批项目已全部隐藏，请换一批或调整筛选。';
         return {
             status: cards.length === 0 ? 'empty' : 'ready',
             cards,
@@ -504,20 +563,26 @@ export class RadarEngine {
         const entry = this.entry(sessionId);
         if (entry.autoRetry !== undefined)
             this.clearTimer(entry.autoRetry);
+        const key = entry.lastKey;
         entry.autoRetry = this.setTimer(() => {
             entry.autoRetry = undefined;
-            if (this.disposed)
+            if (this.disposed || entry.lastKey !== key || entry.inflight || !this.deps.settings().allowNetwork ||
+                this.deps.settings().manualSearch || entry.state.status !== 'rateLimited')
                 return;
-            void this.refresh(sessionId, true).catch((error) => {
+            void this.keyFor(sessionId, this.deps.settings()).then(current => {
+                if (current === key && entry.lastKey === key && !entry.inflight && !this.disposed) {
+                    return this.refresh(sessionId, true);
+                }
+            }).catch((error) => {
                 this.log(`限速后重试失败：${error instanceof Error ? error.message : String(error)}`);
             });
-        }, Math.min(ms + 500, RETRY_AFTER_DEFAULT_MS * 15));
+        }, Math.min(ms + 500, 2_147_483_647));
     }
-    kickL2(sessionId, entry) {
+    kickL2(sessionId, entry, hash, at, cancel) {
         const runner = this.deps.l2;
         if (runner === undefined)
             return;
-        if (!this.deps.settings().enableAiSummary)
+        if (cancel.aborted || !this.deps.settings().allowNetwork || !this.deps.settings().enableAiSummary)
             return;
         // Cached renders re-enter here on every cache hit; one batch per minute is
         // plenty because the answer is memoised in summaries.json anyway.
@@ -530,7 +595,7 @@ export class RadarEngine {
         entry.l2At = now;
         void runner
             .run(cards, sessionId, (rows) => {
-            if (this.disposed)
+            if (this.disposed || cancel.aborted)
                 return;
             const byName = new Map(rows.map((row) => [row.fullName, row.zh]));
             let changed = false;
@@ -544,26 +609,20 @@ export class RadarEngine {
             if (!changed)
                 return;
             entry.state = { ...entry.state, cards: next };
-            void this.persistCacheCards(entry.state.cards);
-        })
-            .catch((error) => {
-            this.log(`AI 摘要失败：${error instanceof Error ? error.message : String(error)}`);
+            void this.deps.store.cache.update(file => {
+                const cached = file.entries[hash];
+                if (cancel.aborted || !cached || cached.at !== at)
+                    return;
+                cached.cards = cached.cards.map(card => {
+                    const zh = byName.get(card.fullName);
+                    return zh ? { ...card, zh, zhSource: 'llm' } : card;
+                });
+                return file;
+            });
+        }, cancel)
+            .catch(() => {
+            this.log('AI 摘要失败');
         });
-    }
-    /** Update summary.text of the cache entry the current cards came from. */
-    async persistCacheCards(cards) {
-        const file = await this.deps.store.cache.read();
-        let touched = false;
-        for (const entry of Object.values(file.entries)) {
-            const names = new Set(entry.cards.map((card) => card.fullName));
-            const allPresent = cards.every((card) => names.has(card.fullName));
-            if (!allPresent)
-                continue;
-            entry.cards = cards;
-            touched = true;
-        }
-        if (touched)
-            await this.deps.store.cache.write(file);
     }
     async readCache(hash) {
         try {
@@ -574,67 +633,78 @@ export class RadarEngine {
             return undefined;
         }
     }
-    async writeCache(entry) {
+    async writeCache(entry, cancel) {
         try {
-            const file = await this.deps.store.cache.read();
-            file.entries[entry.queryHash] = entry;
-            await this.deps.store.cache.write(file);
+            await this.deps.store.cache.update(file => {
+                if (cancel.aborted)
+                    return;
+                file.entries[entry.queryHash] = entry;
+                return file;
+            });
             await this.deps.store.pruneCache(this.now());
         }
         catch (error) {
             this.log(`写入缓存失败：${error instanceof Error ? error.message : String(error)}`);
         }
     }
-    async feedback() {
-        if (this.feedbackCache !== undefined)
-            return this.feedbackCache;
-        this.feedbackCache = await this.deps.store.feedback.read();
-        return this.feedbackCache;
-    }
-    /** 「不感兴趣」: 30-day cooldown, and the card leaves the panel immediately. */
-    async dismiss(fullName) {
-        const name = fullName.trim();
-        if (name === '')
+    async dismiss(fullName, sessionId) {
+        const name = fullName.trim().toLowerCase();
+        if (!name)
             return undefined;
-        const feedback = { ...(await this.feedback()) };
-        feedback.dismissed = { ...feedback.dismissed, [name]: this.now() };
-        this.feedbackCache = feedback;
-        await this.deps.store.feedback.write(feedback);
+        const file = this.deps.store.feedback;
+        await file.update(feedback => {
+            feedback.dismissed[name] = this.now();
+            return feedback;
+        });
         let affected;
-        for (const entry of this.sessions.values()) {
-            if (!entry.state.cards.some((card) => card.fullName === name))
-                continue;
-            entry.state = { ...entry.state, cards: entry.state.cards.filter((card) => card.fullName !== name) };
-            affected = entry.state;
+        for (const [id, entry] of this.sessions) {
+            const cards = entry.state.cards.filter(card => card.fullName.toLowerCase() !== name);
+            if (cards.length !== entry.state.cards.length) {
+                entry.state = { ...entry.state, cards };
+                if (!cards.length && entry.state.status !== 'loading') {
+                    entry.state.status = 'empty';
+                    entry.state.notice = '本批项目已全部隐藏，请换一批。';
+                }
+            }
+            if (id === sessionId || sessionId === undefined)
+                affected = entry.state;
         }
-        return affected;
+        return file.persisted ? affected : { ...(affected ?? idleState()), persistenceWarning: true };
     }
-    /** 「打开」 click counter — feeds the small owner/topic boost in the ranker. */
     async recordClick(fullName) {
         const name = fullName.trim();
-        if (name === '')
+        if (!name)
             return;
-        const feedback = { ...(await this.feedback()) };
-        const next = (feedback.clicked[name] ?? 0) + 1;
-        feedback.clicked = { ...feedback.clicked, [name]: next };
-        this.feedbackCache = feedback;
-        await this.deps.store.feedback.write(feedback);
+        await this.deps.store.feedback.update(feedback => {
+            feedback.clicked[name] = (feedback.clicked[name] ?? 0) + 1;
+            return feedback;
+        });
     }
-    /** Forget the cached in-memory state for one session (settings changed). */
+    async clearLocalData() {
+        this.invalidate();
+        this.sessions.clear();
+        this.overrides = new Map();
+        const { cache, summaries, feedback, signals } = this.deps.store;
+        await Promise.all([
+            cache.write({ entries: {} }), summaries.write({ entries: {} }),
+            feedback.write({ dismissed: {}, clicked: {}, stars: {} }), signals.write({ sessions: {} }),
+        ]);
+        return [cache, summaries, feedback, signals].every(file => file.persisted);
+    }
     invalidate(sessionId) {
-        if (sessionId === undefined) {
-            this.feedbackCache = undefined;
-            for (const entry of this.sessions.values()) {
-                entry.lastKey = '';
-                entry.lastAt = 0;
-            }
-            return;
+        for (const [id, entry] of this.sessions) {
+            if (sessionId !== undefined && id !== sessionId)
+                continue;
+            entry.controller?.abort();
+            if (entry.autoRetry !== undefined)
+                this.clearTimer(entry.autoRetry);
+            entry.autoRetry = undefined;
+            entry.inflight = undefined;
+            entry.lastKey = '';
+            entry.l2At = undefined;
+            entry.lastAt = 0;
+            entry.state = idleState();
         }
-        const entry = this.sessions.get(sessionId);
-        if (entry === undefined)
-            return;
-        entry.lastKey = '';
-        entry.lastAt = 0;
     }
 }
 function errorSourceOf(query, signal) {

@@ -14,7 +14,7 @@
   "radar.loading.hint": "The first refresh takes 2–4 seconds; after that the cache opens instantly.",
   "radar.loading.title": "Searching GitHub for related projects",
   "radar.offline": "GitHub is unreachable",
-  "radar.privacy": "This panel only reads a short text digest of the current session; it never uploads your code or chat log.",
+  "radar.privacy": "Search sends query terms to GitHub. AI summaries use public repository information.",
   "radar.quota": "Quota {remaining}/{limit} per minute",
   "radar.quota.none": "Quota unknown",
   "radar.quota.token": "Token quota {remaining}/{limit} per minute",
@@ -30,7 +30,7 @@
   "radar.why.keyword": "Because you mentioned \"{x}\"",
   "radar.why.language": "Because you work with {x}",
   "setting.allowNetwork": "Allow network",
-  "setting.allowNetwork.hint": "When off, the panel only replays the local cache.",
+  "setting.allowNetwork.hint": "Turn off to use cached results only. Pauses searches, connection tests and AI summaries.",
   "setting.cancel": "Close",
   "setting.chineseOnly": "Chinese projects only",
   "setting.chineseOnly.hint": "Keeps only projects with Chinese maintainers or descriptions; this narrows results a lot.",
@@ -65,5 +65,14 @@
   "radar.ask.failed": "Could not write to the composer; copy the URL instead",
   "radar.ask.full": "The composer already has text — send or clear it first",
   "radar.trending.chip": "Trending now",
-  "radar.trending.hint": "Nothing specific in this session yet — here is what is hot right now. Press ⟳ for another batch, or 「＋ Add keyword」 to steer it."
+  "radar.trending.hint": "Nothing specific in this session yet — here is what is hot right now. Press ⟳ for another batch, or 「＋ Add keyword」 to steer it.",
+  "radar.preview": "Confirm GitHub search",
+  "radar.wait": "Open a session first.",
+  "radar.unsaved": "Changes are in memory only. Could not save to disk.",
+  "setting.manualSearch": "Confirm before searching",
+  "setting.manualSearch.hint": "Turn off to search known public terms automatically. Custom terms still require confirmation.",
+  "setting.clear": "Clear local data",
+  "setting.confirmClear": "Click again to confirm",
+  "setting.cleared": "Cleared",
+  "setting.clearHint": "Clear cached results, summaries, clicks, dismissals and edited signals across sessions. Settings and diagnostics are kept."
 }

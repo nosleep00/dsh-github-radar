@@ -4,7 +4,7 @@
  * Reads the last three user messages of a session and boils them down to at
  * most five technical keywords plus one error excerpt. Raw conversation text
  * never leaves this module: only the keywords and the (already truncated)
- * error line are used for searching.
+ * error line are available to the panel. The engine sends only recognized error categories.
  */
 import type { RadarSignal } from './types.js'
 import { CN_TECH_MAP, stableHash } from './query.js'
@@ -84,6 +84,9 @@ const CJK_STOPWORDS = new Set([
 
 /** Terms that reliably find repositories on GitHub. */
 const TECH_HINTS = new Set([
+  ...Object.values(CN_TECH_MAP), 'scrapy', 'requests', 'axios', 'express', 'spring',
+  'go', 'c', 'c++', 'c#', 'r', 'scala', 'dart', 'lua', 'shell', 'html', 'css',
+  'next.js', 'node.js', 'tailwindcss', 'angular', 'graphql', 'pdf', 'json', 'sql',
   'docker', 'kubernetes', 'k8s', 'python', 'typescript', 'javascript', 'rust',
   'golang', 'java', 'kotlin', 'swift', 'ruby', 'php', 'react', 'vue',
   'svelte', 'nextjs', 'nuxt', 'node', 'deno', 'bun', 'pnpm', 'npm', 'yarn',
@@ -171,6 +174,8 @@ function isNoise(token: string): boolean {
 /** Drop fenced code blocks, URLs, absolute paths and long digests. */
 export function stripNoise(text: string): string {
   return text
+    .replace(/[^\s@]+@[^\s@]+/g, ' ')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/~~~[\s\S]*?~~~/g, ' ')
     .replace(/https?:\/\/\S+/g, ' ')
@@ -394,4 +399,14 @@ export function signalHash(signal: RadarSignal): string {
       languages: [...signal.languages].sort(),
     }),
   )
+}
+
+export function isPublicTerm(term: string): boolean {
+  return TECH_HINTS.has(term.trim().toLowerCase())
+}
+
+/** Only explicitly entered short terms can be offered for manual confirmation. */
+export function isPreviewTerm(term: string): boolean {
+  return /^[\p{L}\d+#-]+(?: [\p{L}\d+#-]+){0,4}$/u.test(term) &&
+    term.length <= 60 && !/[A-Za-z0-9-]{24,}/.test(term)
 }

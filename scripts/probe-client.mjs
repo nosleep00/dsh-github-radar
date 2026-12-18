@@ -76,6 +76,8 @@ const textOf = (node) => {
   return (node.children || []).map(textOf).join(' ')
 }
 
+let captureEffects = false
+const effects = []
 const React = {
   createElement(type, props, ...children) {
     return { type, props: props || {}, children }
@@ -89,7 +91,7 @@ const React = {
     }
     return [hookStates[index], set]
   },
-  useEffect() {},
+  useEffect(fn) { if (captureEffects) effects.push(fn) },
   useLayoutEffect() {},
   useMemo(factory) {
     return factory()
@@ -182,6 +184,53 @@ const tree = render(React.createElement(paneReg.Component, { ...injected, t: (ke
 const text = textOf(tree).replace(/\s+/g, ' ').trim()
 console.log('pane text:', text.slice(0, 400))
 console.log('pane render ok:', text.length > 0)
+
+// Exercise the actual confirmation handler with an isolated local fetch stub.
+resetHooks()
+const queries = ['redis in:name,description,topics stars:>=30']
+hookStates[0] = { status: 'empty', cards: [], queries, requiresConfirmation: true }
+const preview = render(React.createElement(paneReg.Component, injected))
+function findConfirm(node) {
+  if (!node || typeof node !== 'object') return
+  if (node.type === 'button' && textOf(node).includes('确认搜索 GitHub')) return node
+  for (const child of node.children || []) {
+    const result = findConfirm(child)
+    if (result) return result
+  }
+}
+const confirm = findConfirm(preview)
+if (!confirm || !textOf(preview).includes(queries[0])) throw new Error('missing query preview')
+let approved
+sandbox.fetch = async (path, init) => {
+  if (path === '/radar/refresh') approved = JSON.parse(init.body).approved
+  return { ok: true, json: async () => ({ status: 'empty', cards: [] }) }
+}
+confirm.props.onClick()
+if (JSON.stringify(approved) !== JSON.stringify(queries)) throw new Error('preview and approved queries differ')
+console.log('manual preview and confirmation ok: true')
+
+// Run the visibility effect rather than treating useEffect as a no-op.
+resetHooks()
+const listeners = new Map()
+let reads = 0
+sandbox.document.hidden = true
+sandbox.document.addEventListener = (key, fn) => listeners.set(key, fn)
+sandbox.document.removeEventListener = key => listeners.delete(key)
+sandbox.fetch = async path => {
+  if (path.startsWith('/radar/state?sessionId=')) reads++
+  return { ok: true, json: async () => ({ status: 'empty', cards: [] }) }
+}
+captureEffects = true
+render(React.createElement(paneReg.Component, injected))
+const cleanups = effects.map(fn => fn())
+if (reads !== 0) throw new Error('hidden panel requested state')
+sandbox.document.hidden = false
+listeners.get('visibilitychange')()
+if (reads !== 1) throw new Error('visible panel did not load precisely once')
+for (const cleanup of cleanups) if (typeof cleanup === 'function') cleanup()
+if (listeners.has('visibilitychange')) throw new Error('visibility listener leaked')
+captureEffects = false
+console.log('hidden panel and listener cleanup ok: true')
 
 const components = module.__components || {}
 const label = (key) => key

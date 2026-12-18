@@ -23,7 +23,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - run: node --check client/client.js
+      - run: node scripts/probe-client.mjs
       - run: pnpm build
+      - run: node scripts/probe-host.mjs --offline
 
       # The built host half is committed; make sure a contributor rebuilt it.
       - name: dist is up to date

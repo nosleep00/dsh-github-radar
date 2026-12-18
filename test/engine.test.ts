@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -19,6 +19,7 @@ const { RadarEngine } = await import('../src/host/engine.js')
 const { createStore } = await import('../src/host/store.js')
 const { DEFAULT_SETTINGS } = await import('../src/host/index.js')
 
+import { GithubClient } from '../src/host/github.js'
 import type { SearchOutcome } from '../src/host/github.js'
 import type { L2Runner } from '../src/host/engine.js'
 import type { RadarQuota, RadarSettings } from '../src/host/types.js'
@@ -70,7 +71,7 @@ const events = [
 ]
 
 function settings(over: Partial<RadarSettings> = {}): RadarSettings {
-  return { ...DEFAULT_SETTINGS, ...over }
+  return { ...DEFAULT_SETTINGS, manualSearch: false, ...over }
 }
 
 function makeEngine(options: {
@@ -380,4 +381,171 @@ describe('RadarEngine', () => {
     expect(state.keywords).toHaveLength(5)
     expect(state.keywords).toEqual(['a', 'b', 'c', 'd', 'e'])
   })
+})
+
+describe('network boundaries and cached feedback', () => {
+  it('filters internal names and raw errors before searching', async () => {
+    const input = [{ ...events[0], data: { message: { content: [{ type: 'text', text: '内部项目 OrionBilling 使用 Redis 缓存' }] } } }]
+    const { engine, client } = makeEngine({ events: input })
+    await engine.refresh('private')
+    await engine.setSignal('private', { errorText: "ModuleNotFoundError: No module named 'OrionBilling'" })
+    expect(client.queries.join(' ')).toMatch(/redis/i)
+    expect(client.queries.join(' ')).not.toMatch(/OrionBilling/i)
+  })
+
+  it('requires an exact current preview even on forced refresh', async () => {
+    const { engine, client } = makeEngine({ settings: settings({ manualSearch: true }) })
+    const preview = await engine.refreshNow('manual')
+    const edited = await engine.setSignal('manual', { keywords: ['redis'] })
+    await engine.refreshNow('manual', preview.queries)
+    expect(client.queries).toEqual([])
+    await engine.refreshNow('manual', edited.queries)
+    expect(client.queries).toEqual(edited.queries)
+    expect(client.queries.length).toBeGreaterThan(0)
+  })
+
+  it('applies dismissals across sessions, restart and offline cache', async () => {
+    const dir = freshDir()
+    const { engine } = makeEngine({ dir })
+    await engine.refresh('first')
+    await engine.dismiss('A/ONE')
+    expect((await engine.refresh('second')).cards.map(c => c.fullName)).toEqual(['b/two'])
+    const offline = makeEngine({ dir, settings: settings({ allowNetwork: false }) })
+    expect((await offline.engine.refresh('third')).cards.map(c => c.fullName)).toEqual(['b/two'])
+    await offline.engine.dismiss('b/two')
+    expect((await offline.engine.refresh('fourth')).status).toBe('empty')
+  })
+})
+
+it('keeps the full result on all-304 and mixed revalidation', async () => {
+  const { store } = makeEngine({})
+  let round = 0
+  const client = new GithubClient({
+    minIntervalMs: 0,
+    fetchImpl: async url => {
+      const first = new URL(String(url)).searchParams.get('q')!.startsWith('redis')
+      if (round === 1 || (round === 2 && first)) return new Response(null, { status: 304 })
+      const name = first ? 'a/one' : round ? 'c/three' : 'b/two'
+      return new Response(JSON.stringify({ items: [repo(name)] }), { headers: { etag: name } })
+    },
+  })
+  const engine = new RadarEngine({ client, store, getEvents: () => [], settings: () => settings(), now: () => NOW })
+  const names = (state: Awaited<ReturnType<typeof engine.refresh>>) => state.cards.map(c => c.fullName).sort()
+  expect(names(await engine.setSignal('s', { keywords: ['redis', 'python'] }))).toEqual(['a/one', 'b/two'])
+  round++
+  expect(names(await engine.refreshNow('s'))).toEqual(['a/one', 'b/two'])
+  round++
+  expect(names(await engine.refreshNow('s'))).toEqual(['a/one', 'c/three'])
+})
+
+it('does not execute automatic or relaxed searches during a rate-limit window', async () => {
+  const { engine, client, timers, current } = makeEngine({
+    respond: () => ({ kind: 'rateLimited', retryAfterMs: 30000, message: 'wait' }),
+  })
+  await engine.refresh('s')
+  await engine.get('s')
+  await engine.refreshNow('s')
+  await engine.refreshNow('other')
+  expect(client.queries.length).toBe(1)
+  expect(timers.length).toBe(1)
+  current.allowNetwork = false
+  engine.invalidate()
+  timers[0]()
+  await engine.refreshNow('s')
+  expect(client.queries.length).toBe(1)
+})
+
+it('never sends unknown auto terms and requires confirmation for a custom term', async () => {
+  const { engine, client } = makeEngine({})
+  const state = await engine.setSignal('s', {
+    keywords: ['OrionBilling', 'local@example.net', '/home/private/file', 'https://example.net'],
+    errorText: 'Error: internal text only',
+  })
+  expect(state.requiresConfirmation).toBe(true)
+  expect(state.queries).toHaveLength(1)
+  expect(state.queries![0]).toContain('OrionBilling')
+  expect(client.queries).toEqual([])
+  await engine.refreshNow('s', state.queries)
+  expect(client.queries).toEqual(state.queries)
+})
+
+it('applies late summaries only to the matching batch, preserving hidden and unrelated cards', async () => {
+  let finish!: Parameters<L2Runner['run']>[2]
+  const { engine, store } = makeEngine({ l2: { run: async (_, __, onBatch) => { finish = onBatch } } })
+  await engine.refresh('s')
+  await store.cache.update(file => {
+    const first = Object.values(file.entries)[0]
+    file.entries.other = { ...structuredClone(first), queryHash: 'other', cards: [...first.cards, { ...first.cards[0], fullName: 'c/three' }] }
+    return file
+  })
+  await engine.dismiss('b/two')
+  finish([{ fullName: 'a/one', zh: '更新摘要' }])
+  const file = await store.cache.read()
+  expect(file.entries.other.cards).toHaveLength(3)
+  expect(file.entries.other.cards[0].zh).not.toBe('更新摘要')
+  const cards = (await engine.refresh('other-session')).cards
+  expect(cards.map(c => c.fullName)).toEqual(['a/one'])
+  expect(cards[0].zh).toBe('更新摘要')
+})
+
+it('serializes concurrent updates, including overlapping cache pruning', async () => {
+  const { engine, store } = makeEngine({})
+  await Promise.all([engine.recordClick('a/one'), engine.recordClick('a/one'), engine.dismiss('b/two')])
+  await Promise.all([engine.setSignal('s1', { keywords: ['redis'] }), engine.setSignal('s2', { keywords: ['python'] })])
+  const feedback = await store.feedback.read()
+  expect(feedback.clicked['a/one']).toBe(2)
+  expect(feedback.dismissed['b/two']).toBe(NOW)
+  expect(Object.keys((await store.cache.read()).entries)).toHaveLength(2)
+  expect(Object.keys((await store.signals.read()).sessions)).toHaveLength(2)
+})
+
+it('reports a failed disk write and continues to honor dismissals in memory', async () => {
+  const dir = freshDir()
+  writeFileSync(join(dir, 'plugin-data'), 'simulate unavailable directory')
+  const { engine } = makeEngine({ dir })
+  await engine.refresh('s')
+  const result = await engine.dismiss('a/one', 's')
+  expect(result?.persistenceWarning).toBe(true)
+  expect((await engine.refresh('other')).cards.map(c => c.fullName)).toEqual(['b/two'])
+})
+
+it('does not replace a dismissed card or apply an AI response after going offline', async () => {
+  let finish!: Parameters<L2Runner['run']>[2]
+  let signal!: AbortSignal
+  const { engine, current } = makeEngine({
+    l2: { run: async (_, __, onBatch, cancel) => { finish = onBatch; signal = cancel } },
+  })
+  await engine.refresh('s')
+  await engine.dismiss('b/two', 's')
+  current.allowNetwork = false
+  engine.invalidate()
+  expect(signal.aborted).toBe(true)
+  finish([{ fullName: 'a/one', zh: '迟到的摘要' }])
+  const result = await engine.refresh('s')
+  expect(result.cards.map(c => c.fullName)).toEqual(['a/one'])
+  expect(result.cards[0].zhSource).toBe('template')
+})
+
+it('keeps the requesting session when dismissing a shared card', async () => {
+  const { engine } = makeEngine({})
+  await engine.setSignal('a', { keywords: ['redis'] })
+  await engine.setSignal('b', { keywords: ['python'] })
+  const result = await engine.dismiss('a/one', 'a')
+  expect(result?.keywords).toEqual(['redis'])
+  expect((await engine.get('b')).cards.map(c => c.fullName)).toEqual(['b/two'])
+})
+
+it('counts an unexpected 304 retry against the same search budget', async () => {
+  const { store } = makeEngine({})
+  let calls = 0
+  const client = new GithubClient({
+    minIntervalMs: 0,
+    fetchImpl: async () => {
+      calls++
+      return calls === 1 ? new Response(null, { status: 304 }) : new Response('{"items":[]}')
+    },
+  })
+  const engine = new RadarEngine({ client, store, getEvents: () => [], settings: () => settings(), now: () => NOW })
+  await engine.setSignal('budget', { keywords: ['redis', 'python', 'react'] })
+  expect(calls).toBe(3)
 })

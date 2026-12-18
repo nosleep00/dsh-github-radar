@@ -44,6 +44,7 @@ export interface RepoCard {
 
 /** The de-identified context extracted from the conversation. */
 export interface RadarSignal {
+  filtered?: boolean
   sessionId: string
   /** Up to 5 technical keywords. Never raw conversation text. */
   keywords: string[]
@@ -73,6 +74,9 @@ export interface RadarQuota {
 
 /** Everything the panel needs for one render. */
 export interface RadarState {
+  queries?: string[]
+  requiresConfirmation?: boolean
+  persistenceWarning?: boolean
   status: RadarStatus
   cards: RepoCard[]
   /** Last successful data timestamp (ms). */
@@ -165,5 +169,6 @@ export interface RadarSettings {
   chineseOnly: boolean
   githubToken: string
   proxyUrl: string
+  manualSearch: boolean
   allowNetwork: boolean
 }

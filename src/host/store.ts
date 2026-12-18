@@ -12,7 +12,7 @@
  */
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import type {
   CacheEntry,
@@ -54,38 +54,53 @@ export class JsonFile<T> {
     private readonly normalize?: (value: unknown) => T,
   ) {}
 
+  private loading?: Promise<T>
+  persisted = true
+
   async read(): Promise<T> {
+    await this.pending
+    return this.load()
+  }
+
+  private async load(): Promise<T> {
     if (this.cache !== undefined) return this.cache
-    try {
-      const raw = await readFile(this.path, 'utf8')
+    this.loading ??= readFile(this.path, 'utf8').then(raw => {
       const parsed: unknown = JSON.parse(raw)
-      this.cache = this.normalize === undefined ? (parsed as T) : this.normalize(parsed)
-    } catch {
-      this.cache = this.fallback()
-    }
+      return this.normalize ? this.normalize(parsed) : parsed as T
+    }).catch(() => this.fallback())
+    this.cache = await this.loading
+    this.loading = undefined
     return this.cache
   }
 
-  /** Queue a write; failures are swallowed so a read-only home never breaks the panel. */
-  async write(value: T): Promise<void> {
-    this.cache = value
-    const previous = this.pending ?? Promise.resolve()
-    this.pending = previous.then(async () => {
-      writeCounter += 1
-      const tmp = `${this.path}.${process.pid}.${writeCounter}.tmp`
+  write(value: T): Promise<void> {
+    return this.update(() => value)
+  }
+
+  /** Serialize the complete read/modify/rename operation, including pruning. */
+  update(change: (current: T) => T | undefined): Promise<void> {
+    const run = (this.pending ?? Promise.resolve()).then(async () => {
+      const value = change(await this.load())
+      if (value === undefined) return
+      this.cache = value
+      const tmp = this.path + '.' + process.pid + '.' + (++writeCounter) + '.tmp'
       try {
-        await mkdir(pluginDataDir(), { recursive: true })
-        await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+        await mkdir(dirname(this.path), { recursive: true })
+        await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8')
         await rename(tmp, this.path)
+        this.persisted = true
       } catch {
+        this.persisted = false
         await rm(tmp, { force: true }).catch(() => undefined)
       }
     })
-    await this.pending
+    this.pending = run.catch(() => undefined)
+    return run
   }
 
   /** Drop the in-memory copy (used by tests and after an external edit). */
   forget(): void {
+    this.loading = undefined
     this.cache = undefined
   }
 }
@@ -124,7 +139,7 @@ function normalizeFeedback(value: unknown): FeedbackFile {
     return out
   }
   return {
-    dismissed: numbers(record?.dismissed),
+    dismissed: Object.fromEntries(Object.entries(numbers(record?.dismissed)).map(([k,v]) => [k.toLowerCase(), v])),
     clicked: numbers(record?.clicked),
     stars: numbers(record?.stars),
   }
@@ -207,36 +222,39 @@ export function createStore(): Store {
     summaries,
     signals,
     async pruneCache(now = Date.now()) {
-      const file = await cache.read()
-      const entries = Object.entries(file.entries)
-      entries.sort((a, b) => b[1].at - a[1].at)
-      const kept: Record<string, CacheEntry> = {}
-      let bytes = 0
-      for (const [key, entry] of entries.slice(0, MAX_CACHE_ENTRIES)) {
-        const size = JSON.stringify(entry).length
-        if (bytes + size > MAX_CACHE_BYTES) continue
-        bytes += size
-        kept[key] = entry
-      }
-      // Also forget anything older than a day: it can no longer serve a replay.
-      for (const [key, entry] of Object.entries(kept)) {
-        if (now - entry.at > 86_400_000) delete kept[key]
-      }
-      await cache.write({ entries: kept })
+      await cache.update(file => {
+        const entries = Object.entries(file.entries)
+        entries.sort((a, b) => b[1].at - a[1].at)
+        const kept: Record<string, CacheEntry> = {}
+        let bytes = 0
+        for (const [key, entry] of entries.slice(0, MAX_CACHE_ENTRIES)) {
+          const size = Buffer.byteLength(JSON.stringify(entry), 'utf8')
+          if (bytes + size > MAX_CACHE_BYTES) continue
+          bytes += size
+          kept[key] = entry
+        }
+        // Also forget anything older than a day: it can no longer serve a replay.
+        for (const [key, entry] of Object.entries(kept)) {
+          if (now - entry.at > 86_400_000) delete kept[key]
+        }
+        return { entries: kept }
+      })
     },
     async pruneSummaries() {
-      const file = await summaries.read()
-      const entries = Object.entries(file.entries)
-      if (entries.length <= MAX_SUMMARY_ENTRIES) return
-      entries.sort((a, b) => b[1].at - a[1].at)
-      await summaries.write({ entries: Object.fromEntries(entries.slice(0, MAX_SUMMARY_ENTRIES)) })
+      await summaries.update(file => {
+        const entries = Object.entries(file.entries)
+        if (entries.length <= MAX_SUMMARY_ENTRIES) return
+        entries.sort((a, b) => b[1].at - a[1].at)
+        return { entries: Object.fromEntries(entries.slice(0, MAX_SUMMARY_ENTRIES)) }
+      })
     },
     async pruneSignals() {
-      const file = await signals.read()
-      const entries = Object.entries(file.sessions)
-      if (entries.length <= MAX_SIGNAL_ENTRIES) return
-      entries.sort((a, b) => b[1].at - a[1].at)
-      await signals.write({ sessions: Object.fromEntries(entries.slice(0, MAX_SIGNAL_ENTRIES)) })
+      await signals.update(file => {
+        const entries = Object.entries(file.sessions)
+        if (entries.length <= MAX_SIGNAL_ENTRIES) return
+        entries.sort((a, b) => b[1].at - a[1].at)
+        return { sessions: Object.fromEntries(entries.slice(0, MAX_SIGNAL_ENTRIES)) }
+      })
     },
   }
   return store
@@ -244,17 +262,11 @@ export function createStore(): Store {
 
 /** Drop dismissals older than the retention window (keeps feedback.json small). */
 export async function pruneFeedback(store: Store, now = Date.now()): Promise<void> {
-  const file = await store.feedback.read()
-  let changed = false
-  const dismissed: Record<string, number> = {}
-  for (const [key, at] of Object.entries(file.dismissed)) {
-    if (now - at > DISMISS_RETENTION_MS) {
-      changed = true
-      continue
-    }
-    dismissed[key] = at
-  }
-  if (changed) await store.feedback.write({ ...file, dismissed })
+  await store.feedback.update(file => {
+    const dismissed = Object.fromEntries(Object.entries(file.dismissed)
+      .filter(([, at]) => now - at <= DISMISS_RETENTION_MS))
+    if (Object.keys(dismissed).length !== Object.keys(file.dismissed).length) return { ...file, dismissed }
+  })
 }
 
 export { MAX_CACHE_ENTRIES, MAX_SUMMARY_ENTRIES }

@@ -180,7 +180,10 @@ async function runOneBatch(batch, deps) {
         messages,
         system: SYSTEM_PROMPT,
         maxTokens: 1200,
-        signal: deps.signal ?? AbortSignal.timeout(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+        signal: AbortSignal.any([
+            AbortSignal.timeout(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+            ...(deps.signal ? [deps.signal] : []),
+        ]),
     };
     if (deps.provider !== undefined && deps.provider !== '')
         options.provider = deps.provider;
@@ -222,13 +225,20 @@ export async function summarizeCards(repos, deps) {
         }
         pending.push(repo);
     }
+    if (!deps.signal?.aborted && Object.keys(out).length) {
+        deps.onBatch?.(Object.entries(out).map(([fullName, zh]) => ({ fullName, zh })));
+    }
     if (pending.length === 0)
         return out;
     const batchSize = Math.max(1, Math.min(deps.batchSize ?? DEFAULT_BATCH, 5));
     for (let i = 0; i < pending.length; i += batchSize) {
+        if (deps.signal?.aborted)
+            break;
         const batch = pending.slice(i, i + batchSize);
         try {
             const rows = await runOneBatch(batch, deps);
+            if (deps.signal?.aborted)
+                break;
             if (rows.length === 0) {
                 deps.log?.(`AI 摘要批次无有效结果（${batch.length} 条）`);
                 continue;

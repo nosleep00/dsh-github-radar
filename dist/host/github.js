@@ -1,10 +1,10 @@
 export const DEFAULT_BASE_URL = 'https://api.github.com';
-export const USER_AGENT = 'dsh-github-radar/0.1.0';
+export const USER_AGENT = 'dsh-github-radar/0.1.1';
 const PER_PAGE = 20;
 const ANON_INTERVAL_MS = 2_000;
 const TOKEN_INTERVAL_MS = 1_000;
 const MIN_RETRY_MS = 1_000;
-const MAX_RETRY_MS = 15 * 60_000;
+const MAX_RETRY_MS = 2_147_480_000;
 function headerOf(response, name) {
     const headers = response.headers;
     if (headers === null || headers === undefined)
@@ -74,7 +74,9 @@ export async function createProxyDispatcher(proxyUrl) {
 export class GithubClient {
     chain = Promise.resolve();
     lastStart = 0;
-    etags = new Map();
+    pages = new Map();
+    retryAt = 0;
+    epoch = 0;
     now;
     sleep;
     fetchImpl;
@@ -96,7 +98,15 @@ export class GithubClient {
     }
     /** Swap the token without rebuilding the queue. */
     setToken(token) {
+        if (this.token !== token.trim()) {
+            this.clearPages();
+            this.quota = undefined;
+        }
         this.token = (token ?? '').trim();
+    }
+    clearPages() {
+        this.pages.clear();
+        this.epoch++;
     }
     hasToken() {
         return this.token !== '';
@@ -114,8 +124,10 @@ export class GithubClient {
     get lastQuota() {
         return this.quota;
     }
-    enqueue(task) {
+    enqueue(task, signal) {
         const run = this.chain.then(async () => {
+            if (signal?.aborted)
+                return task();
             const wait = this.lastStart + this.minIntervalMs - this.now();
             if (wait > 0)
                 await this.sleep(wait);
@@ -143,14 +155,21 @@ export class GithubClient {
         if (trimmed === '')
             return { kind: 'error', message: '空查询' };
         const page = Number.isFinite(options.page) ? Math.max(1, Math.floor(options.page)) : 1;
-        return this.enqueue(() => this.searchOnce(trimmed, options.signal, true, page));
+        const epoch = this.epoch;
+        return this.enqueue(() => this.searchOnce(trimmed, options.signal, options.reserveRetry ?? (() => true), page, epoch), options.signal);
     }
-    async searchOnce(query, signal, allowRetry, page = 1) {
+    async searchOnce(query, signal, reserveRetry, page, epoch) {
+        const cancelled = () => signal?.aborted || epoch !== this.epoch;
+        if (cancelled())
+            return { kind: 'error', message: '请求已取消' };
+        const wait = this.retryAt - this.now();
+        if (wait > 0)
+            return { kind: 'rateLimited', retryAfterMs: wait, message: 'GitHub 限速' };
         const pageParam = page > 1 ? `&page=${page}` : '';
         const url = `${this.baseUrl}/search/repositories?q=${encodeURIComponent(query)}&sort=stars&order=desc&per_page=${PER_PAGE}${pageParam}`;
         // Page 2 has its own ETag: reusing page 1's validator would hand back 304.
-        const etagKey = page > 1 ? `${query}\u0000p${page}` : query;
-        const etag = this.etags.get(etagKey);
+        const cached = this.pages.get(url);
+        const etag = cached?.etag;
         const init = {
             method: 'GET',
             headers: this.headers(etag === undefined ? {} : { 'if-none-match': etag }),
@@ -167,28 +186,44 @@ export class GithubClient {
             const message = error instanceof Error ? error.message : String(error);
             return { kind: 'error', message: `网络请求失败：${message}` };
         }
+        if (cancelled())
+            return { kind: 'error', message: '请求已取消' };
         const status = typeof response.status === 'number'
             ? response.status
             : 0;
         const quota = parseQuota(response, this.now());
         if (quota !== undefined)
             this.quota = quota;
-        if (status === 304)
-            return { kind: 'notModified', ...(quota === undefined ? {} : { quota }) };
+        if (quota?.remaining === 0)
+            this.retryAt = quota.resetAt * 1000;
+        if (status === 304) {
+            if (!cached) {
+                if (reserveRetry?.()) {
+                    await this.sleep(this.minIntervalMs);
+                    this.lastStart = this.now();
+                    return this.searchOnce(query, signal, undefined, page, epoch);
+                }
+                return { kind: 'error', message: 'GitHub 返回 304 但本地没有对应数据', status };
+            }
+            this.pages.delete(url);
+            this.pages.set(url, cached);
+            return { kind: 'ok', repos: cached.repos, etag: cached.etag, quota };
+        }
         if (status === 403 || status === 429) {
+            this.retryAt = Math.max(this.retryAt, this.now() + retryAfterMs(response, quota, this.now()));
             const resetHint = quota === undefined ? '' : `（额度 ${Math.max(0, quota.remaining)}/${quota.limit}）`;
             return {
                 kind: 'rateLimited',
-                retryAfterMs: retryAfterMs(response, quota, this.now()),
+                retryAfterMs: this.retryAt - this.now(),
                 message: `GitHub 限速${resetHint}`,
                 ...(quota === undefined ? {} : { quota }),
             };
         }
         if (status >= 500) {
-            if (allowRetry) {
-                await this.sleep(1_000);
+            if (reserveRetry?.()) {
+                await this.sleep(Math.max(1_000, this.minIntervalMs));
                 this.lastStart = this.now();
-                return this.searchOnce(query, signal, false, page);
+                return this.searchOnce(query, signal, undefined, page, epoch);
             }
             return { kind: 'error', message: `GitHub 服务异常（HTTP ${status}）`, status };
         }
@@ -209,11 +244,18 @@ export class GithubClient {
         }
         const items = payload.items;
         const repos = Array.isArray(items)
-            ? items.filter((item) => item !== null && typeof item === 'object')
+            ? items.filter(item => item !== null && typeof item === 'object' &&
+                item.private !== true && (!item.visibility || item.visibility === 'public'))
             : [];
         const newEtag = headerOf(response, 'etag');
-        if (newEtag !== undefined)
-            this.etags.set(etagKey, newEtag);
+        if (cancelled())
+            return { kind: 'error', message: '请求已取消' };
+        this.pages.delete(url);
+        if (newEtag) {
+            this.pages.set(url, { etag: newEtag, repos });
+            if (this.pages.size > 40)
+                this.pages.delete(this.pages.keys().next().value);
+        }
         return { kind: 'ok', repos, ...(quota === undefined ? {} : { quota }), ...(newEtag === undefined ? {} : { etag: newEtag }) };
     }
     async readMessage(response) {
@@ -231,9 +273,11 @@ export class GithubClient {
         return '';
     }
     /** `GET /rate_limit` — used by the settings page's 「测试连接」 button. */
-    async rateLimit() {
+    async rateLimit(signal) {
         return this.enqueue(async () => {
-            const init = { method: 'GET', headers: this.headers() };
+            if (signal?.aborted)
+                return { ok: false };
+            const init = { signal, method: 'GET', headers: this.headers() };
             if (this.dispatcher !== undefined)
                 init.dispatcher = this.dispatcher;
             try {

@@ -69,7 +69,7 @@ window.__ModuleLoader__.load({
       'radar.quota': '额度 {remaining}/{limit} 每分钟',
       'radar.quota.token': '令牌额度 {remaining}/{limit} 每分钟',
       'radar.quota.none': '额度未知',
-      'radar.privacy': '面板只会读取当前会话的文字摘要，不会上传你的代码或聊天记录。',
+      'radar.privacy': '搜索会向 GitHub 发送查询词。AI 摘要仅使用公开仓库信息。',
       'setting.title': '雷达设置',
       'setting.githubToken': 'GitHub 只读令牌',
       'setting.githubToken.hint': '可选。配置后搜索额度从每分钟 10 次提升到 30 次。',
@@ -84,7 +84,7 @@ window.__ModuleLoader__.load({
       'setting.minStars': '最低星数',
       'setting.maxCards': '卡片数量',
       'setting.allowNetwork': '允许联网',
-      'setting.allowNetwork.hint': '关掉后只读本地缓存，不会再请求 GitHub。',
+      'setting.allowNetwork.hint': '关闭后仅使用本地缓存，暂停搜索、连接测试和 AI 摘要。',
       'setting.proxyUrl': '代理地址',
       'setting.proxyUrl.hint': '例如 http://127.0.0.1:8080，留空则使用系统环境变量。',
       'setting.save': '保存',
@@ -92,6 +92,15 @@ window.__ModuleLoader__.load({
       'setting.cancel': '关闭',
       'setting.reset': '恢复默认',
       'action.close': '关闭',
+      'radar.preview': '确认搜索 GitHub',
+      'radar.wait': '请先打开一个会话。',
+      'radar.unsaved': '更改仅在本次运行有效，无法写入本地文件。',
+      'setting.manualSearch': '搜索前确认',
+      'setting.manualSearch.hint': '关闭后自动搜索已识别的公开技术词。自定义未知词仍需确认。',
+      'setting.clearHint': '清除所有会话的推荐缓存、摘要、点击、屏蔽与手动信号。保留设置和诊断文件。',
+      'setting.cleared': '已清除',
+      'setting.confirmClear': '再次点击确认清除',
+      'setting.clear': '清除本地数据',
     }
 
     const EN = {
@@ -141,7 +150,7 @@ window.__ModuleLoader__.load({
       'radar.quota': 'Quota {remaining}/{limit} per minute',
       'radar.quota.token': 'Token quota {remaining}/{limit} per minute',
       'radar.quota.none': 'Quota unknown',
-      'radar.privacy': 'This panel only reads a short text digest of the current session; it never uploads your code or chat log.',
+      'radar.privacy': 'Search sends query terms to GitHub. AI summaries use public repository information.',
       'setting.title': 'Radar settings',
       'setting.githubToken': 'GitHub read-only token',
       'setting.githubToken.hint': 'Optional. A token raises the search quota from 10 to 30 requests per minute.',
@@ -156,7 +165,7 @@ window.__ModuleLoader__.load({
       'setting.minStars': 'Minimum stars',
       'setting.maxCards': 'Cards per refresh',
       'setting.allowNetwork': 'Allow network',
-      'setting.allowNetwork.hint': 'When off, the panel only replays the local cache.',
+      'setting.allowNetwork.hint': 'Turn off to use cached results only. Pauses searches, connection tests and AI summaries.',
       'setting.proxyUrl': 'Proxy URL',
       'setting.proxyUrl.hint': 'e.g. http://127.0.0.1:8080. Empty uses the system environment.',
       'setting.save': 'Save',
@@ -164,6 +173,15 @@ window.__ModuleLoader__.load({
       'setting.cancel': 'Close',
       'setting.reset': 'Restore defaults',
       'action.close': 'Close',
+      'radar.preview': 'Confirm GitHub search',
+      'radar.wait': 'Open a session first.',
+      'radar.unsaved': 'Changes are in memory only. Could not save to disk.',
+      'setting.manualSearch': 'Confirm before searching',
+      'setting.manualSearch.hint': 'Turn off to search known public terms automatically. Custom terms still require confirmation.',
+      'setting.clearHint': 'Clear cached results, summaries, clicks, dismissals and edited signals across sessions. Settings and diagnostics are kept.',
+      'setting.cleared': 'Cleared',
+      'setting.confirmClear': 'Click again to confirm',
+      'setting.clear': 'Clear local data',
     }
 
     function translator(dict) {
@@ -219,15 +237,8 @@ window.__ModuleLoader__.load({
 
     const api = {
       state: function (sessionId) {
-        // An empty session id is not fatal: the host falls back to the newest
-        // session and reports which one it used.
-        return request(sessionId ? '/radar/state?sessionId=' + encodeURIComponent(sessionId) : '/radar/state')
+        return request('/radar/state?sessionId=' + encodeURIComponent(sessionId))
       },
-      refresh: (sessionId, force) =>
-        request('/radar/refresh', {
-          method: 'POST',
-          body: JSON.stringify({ sessionId: sessionId, force: force === true }),
-        }),
       dismiss: (sessionId, fullName) =>
         request('/radar/dismiss', { method: 'POST', body: JSON.stringify({ sessionId: sessionId, fullName: fullName }) }),
       click: (fullName) => request('/radar/click', { method: 'POST', body: JSON.stringify({ fullName: fullName }) }),
@@ -326,6 +337,8 @@ window.__ModuleLoader__.load({
       const aiPolls = useRef(0)
       const timer = useRef(null)
       const guard = useRef(null)
+      const pane = useRef(null)
+      const visible = useRef(false)
 
       const stopPolling = function () {
         if (timer.current !== null) {
@@ -343,10 +356,11 @@ window.__ModuleLoader__.load({
       }
 
       const load = function () {
-        if (!alive.current) return
+        if (!alive.current || !sessionId || !visible.current) return
         api.state(sessionId)
           .then(function (payload) {
             if (!alive.current) return
+            clearTimeout(guard.current)
             setStalled(false)
             setState(function (previous) {
               return mergeState(previous, payload)
@@ -372,20 +386,43 @@ window.__ModuleLoader__.load({
       useEffect(
         function () {
           alive.current = true
+          if (!sessionId) {
+            setState(null)
+            return function () { alive.current = false }
+          }
           polls.current = 0
           aiPolls.current = 0
           setState(null)
           setError(null)
           setStalled(false)
-          load()
-          // A panel that never gets an answer must say so instead of showing
-          // skeletons forever — the skeleton is indistinguishable from a hang.
-          if (guard.current !== null) clearTimeout(guard.current)
-          guard.current = setTimeout(function () {
-            guard.current = null
-            if (alive.current) setStalled(true)
-          }, STALL_MS)
+          let intersecting = true
+          let observer
+          const updateVisibility = function () {
+            const next = intersecting && !document.hidden
+            if (visible.current === next) return
+            visible.current = next
+            stopPolling()
+            clearTimeout(guard.current)
+            if (!next) return
+            guard.current = setTimeout(function () {
+              if (alive.current) setStalled(true)
+            }, STALL_MS)
+            load()
+          }
+          if (pane.current && typeof IntersectionObserver === 'function') {
+            intersecting = false
+            observer = new IntersectionObserver(function (entries) {
+              intersecting = entries.some(function (entry) { return entry.isIntersecting })
+              updateVisibility()
+            })
+            observer.observe(pane.current)
+          }
+          document.addEventListener('visibilitychange', updateVisibility)
+          updateVisibility()
           return function () {
+            visible.current = false
+            if (observer) observer.disconnect()
+            document.removeEventListener('visibilitychange', updateVisibility)
             alive.current = false
             if (guard.current !== null) {
               clearTimeout(guard.current)
@@ -397,13 +434,14 @@ window.__ModuleLoader__.load({
         [sessionId],
       )
 
-      const refresh = function (force) {
-        if (!alive.current) return
+      const refresh = function (force, approved) {
+        if (!alive.current || !sessionId) return
+        stopPolling()
         setBusy(true)
         polls.current = 0
         request('/radar/refresh', {
           method: 'POST',
-          body: JSON.stringify({ sessionId: sessionId, force: force !== false }),
+          body: JSON.stringify({ sessionId: sessionId, force: force !== false, approved: approved }),
         })
           .then(function (payload) {
             if (!alive.current) return
@@ -411,6 +449,11 @@ window.__ModuleLoader__.load({
               return mergeState(previous, payload)
             })
             setError(null)
+            if (payload && payload.status === 'ready' && pendingAi(payload)) {
+              aiPolls.current = 0
+              schedule(POLL_MS)
+            }
+            if (payload && payload.status === 'rateLimited') schedule(Math.max(payload.retryAfterMs || 5000, 1500))
             if (payload && (payload.status === 'loading' || payload.status === 'idle')) schedule(1200)
           })
           .catch(function (reason) {
@@ -462,12 +505,21 @@ window.__ModuleLoader__.load({
             }),
           })
         })
-        api.dismiss(sessionId, fullName).catch(function () {})
+        api.dismiss(sessionId, fullName).then(function (payload) {
+          if (alive.current && payload.sessionId === sessionId) setState(payload)
+        }).catch(function () {
+          if (!alive.current) return
+          api.state(sessionId).then(function (payload) {
+            if (alive.current) setState(payload)
+          }).catch(function () {})
+          setError('隐藏失败，请重试')
+        })
       }
 
       return {
         state: state,
         error: error,
+        pane: pane,
         stalled: stalled,
         busy: busy,
         refresh: refresh,
@@ -799,6 +851,8 @@ function analysisPrompt(card, lang) {
     }
 
     function SettingsPanel(props) {
+      const [clearing, setClearing] = useState(false)
+      const [cleared, setCleared] = useState(false)
       const t = seatTranslator(props.t, props.translate || translator(ZH))
       // `initialDraft` lets the render smoke test (scripts/probe-client.mjs)
       // paint the form without a live host; production always starts empty.
@@ -849,6 +903,7 @@ function analysisPrompt(card, lang) {
             languages: draft.languages || [],
             chineseOnly: draft.chineseOnly,
             allowNetwork: draft.allowNetwork,
+            manualSearch: draft.manualSearch,
             proxyUrl: draft.proxyUrl || '',
           })
           .then(function (payload) {
@@ -932,7 +987,7 @@ function analysisPrompt(card, lang) {
                 update('tokenInput', event.target.value)
               },
             }),
-            h('button', { type: 'button', className: 'radar-btn', disabled: testing, onClick: testToken }, testing ? '…' : t('setting.testToken')),
+            h('button', { type: 'button', className: 'radar-btn', disabled: testing || !draft.allowNetwork, onClick: testToken }, testing ? '…' : t('setting.testToken')),
           ),
           h(
             'div',
@@ -966,6 +1021,12 @@ function analysisPrompt(card, lang) {
           h('div', null, h('div', { className: 'radar-field-label' }, t('setting.allowNetwork')), h('div', { className: 'radar-field-hint' }, t('setting.allowNetwork.hint'))),
           h(Toggle, { checked: draft.allowNetwork, onChange: (value) => update('allowNetwork', value) }),
         ),
+        draft.allowNetwork ? h(
+          'div',
+          { className: 'radar-setting-row' },
+          h('div', null, h('div', { className: 'radar-field-label' }, t('setting.manualSearch')), h('div', { className: 'radar-field-hint' }, t('setting.manualSearch.hint'))),
+          h(Toggle, { checked: draft.manualSearch, onChange: (value) => update('manualSearch', value) }),
+        ) : null,
 
         h(
           Field,
@@ -1024,11 +1085,23 @@ function analysisPrompt(card, lang) {
           }),
         ),
 
+        draft.persistenceWarning ? h('div', { className: 'radar-notice' }, t('radar.unsaved')) : null,
+        h('div', { className: 'radar-field-hint' }, t('setting.clearHint')),
+        h('button', {
+          type: 'button', className: 'radar-btn',
+          onClick: function () {
+            if (!clearing) { setClearing(true); setCleared(false); return }
+            setClearing(false)
+            request('/radar/clear-data', { method: 'POST', body: JSON.stringify({ confirm: true }) })
+              .then(function () { setCleared(true) })
+              .catch(function (reason) { setError(reason.message) })
+          },
+        }, t(clearing ? 'setting.confirmClear' : cleared ? 'setting.cleared' : 'setting.clear')),
         error ? h('p', { className: 'radar-error' }, error) : null,
         h(
           'div',
           { className: 'radar-row' },
-          h('button', { type: 'button', className: 'radar-btn radar-btn-primary', onClick: save }, saved ? t('setting.saved') : t('setting.save')),
+          h('button', { type: 'button', className: 'radar-btn radar-btn-primary', onClick: save }, saved && !draft.persistenceWarning ? t('setting.saved') : t('setting.save')),
           h('button', { type: 'button', className: 'radar-btn radar-btn-quiet', onClick: props.onClose }, t('setting.cancel')),
         ),
       )
@@ -1086,7 +1159,7 @@ function analysisPrompt(card, lang) {
       // A transport failure or a request that never answers must surface as an
       // error block, not as an endless skeleton (status stays 'idle' otherwise).
       const failing = radar.error !== null || radar.stalled === true
-      const status = state && state.status ? state.status : failing ? 'error' : 'loading'
+      const status = !sessionId ? 'waiting' : state && state.status ? state.status : failing ? 'error' : 'loading'
       const failureText = state && state.errorMessage
         ? state.errorMessage
         : radar.error !== null
@@ -1123,7 +1196,7 @@ function analysisPrompt(card, lang) {
 
       return h(
         'div',
-        { className: 'radar-pane', 'data-plugin': PLUGIN_ID },
+        { ref: radar.pane, className: 'radar-pane', 'data-plugin': PLUGIN_ID },
         h(
           'header',
           { className: 'radar-head' },
@@ -1143,6 +1216,7 @@ function analysisPrompt(card, lang) {
             label: t('radar.settings'),
             active: showSettings,
             onClick: function () {
+              if (showSettings) radar.refresh(false)
               setShowSettings(!showSettings)
             },
           }),
@@ -1313,6 +1387,9 @@ function analysisPrompt(card, lang) {
             )
           : null,
 
+        !sessionId ? h('div', { className: 'radar-notice' }, t('radar.wait')) : null,
+        radar.error && state ? h('div', { className: 'radar-notice' }, radar.error) : null,
+        state && state.persistenceWarning ? h('div', { className: 'radar-notice' }, t('radar.unsaved')) : null,
         notice !== '' && notice !== null && notice !== undefined
           ? h('div', { className: 'radar-notice' }, notice)
           : null,
@@ -1320,6 +1397,15 @@ function analysisPrompt(card, lang) {
         h(
           'div',
           { className: 'radar-body' },
+          state && state.requiresConfirmation && state.queries && state.queries.length
+            ? h('section', { className: 'radar-preview' },
+                h('div', null, t('radar.privacy')),
+                state.queries.map(function (query) { return h('code', { key: query }, query) }),
+                h('button', { type: 'button', className: 'radar-btn radar-btn-primary',
+                  disabled: radar.busy || status === 'rateLimited' || !!editing,
+                  onClick: function () { radar.refresh(true, state.queries) },
+                }, t('radar.preview')))
+            : null,
           status === 'loading'
             ? h(
                 'div',
@@ -1331,7 +1417,7 @@ function analysisPrompt(card, lang) {
               )
             : null,
 
-          status === 'empty'
+          status === 'empty' && !(state.requiresConfirmation && state.queries && state.queries.length)
             ? h(
                 'div',
                 { className: 'radar-empty' },
@@ -1348,7 +1434,7 @@ function analysisPrompt(card, lang) {
                 { className: 'radar-empty' },
                 h('div', { className: 'radar-empty-icon' }, h(Icon, { name: 'dot', size: 26 })),
                 h('p', { className: 'radar-empty-title' }, t('radar.rateLimited')),
-                h('p', { className: 'radar-hint radar-center' }, retryAfterMs > 0 ? Math.round(retryAfterMs / 1000) + ' 秒后自动重试' : '稍后自动重试'),
+                h('p', { className: 'radar-hint radar-center' }, state.requiresConfirmation ? '限速结束后请重新确认搜索' : retryAfterMs > 0 ? Math.round(retryAfterMs / 1000) + ' 秒后自动重试' : '稍后自动重试'),
                 h('button', { type: 'button', className: 'radar-btn', onClick: function () { setShowSettings(true) } }, '配置令牌'),
               )
             : null,
@@ -1417,7 +1503,8 @@ function analysisPrompt(card, lang) {
               type: 'button',
               className: 'radar-link radar-link-quiet',
               onClick: function () {
-                setShowSettings(!showSettings)
+                if (showSettings) radar.refresh(false)
+              setShowSettings(!showSettings)
               },
             },
             t('radar.settings'),
@@ -1444,6 +1531,8 @@ function analysisPrompt(card, lang) {
 .radar-icon-btn:hover{background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.16));color:var(--dsw-alias-label-primary);}
 .radar-icon-btn:disabled{opacity:.4;cursor:default;}
 .radar-icon-btn.is-active{background:rgba(91,141,239,.16);color:var(--dsw-alias-brand-primary,#5b8def);}
+.radar-preview{display:grid;gap:8px;padding:12px;font-size:12px;line-height:1.5;}
+.radar-preview code{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;}
 .radar-signals{padding:8px 12px;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));}
 .radar-signals-head{font-size:11px;color:var(--dsw-alias-label-secondary);opacity:.85;margin-bottom:6px;display:flex;align-items:center;gap:8px;}
 .radar-signals-spacer{flex:1;}
@@ -1551,7 +1640,7 @@ function analysisPrompt(card, lang) {
     // generic "nothing can view this" notice, which is impossible to diagnose.
     function RadarPaneSafe(props) {
       try {
-        return RadarPane(props)
+        return h(RadarPane, Object.assign({}, props, { key: props.sessionId }))
       } catch (error) {
         reportClientError('render', error)
         return h(

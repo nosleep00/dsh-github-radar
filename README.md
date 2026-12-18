@@ -1,6 +1,6 @@
 # GitHub Radar (dsh-github-radar)
 
-A DeepSeek Harness plugin that opens a panel in the **right sidebar** and, based on what the current session is talking about, finds five relevant open-source projects on GitHub — with a one-line **Chinese** summary, a reason why it was picked, and an install command.
+A DeepSeek Harness plugin that opens a panel in the **right sidebar** and, based on what the current session is talking about, previews search terms and finds up to five relevant open-source projects after confirmation on GitHub — with a one-line **Chinese** summary, a reason why it was picked, and an install command.
 
 ![icon](icon.svg)
 
@@ -14,11 +14,11 @@ storefronts show them in this order.
 
 ## Why
 
-Looking for a library, hitting an error, or exploring an unfamiliar area usually means: open a browser tab, invent keywords, scroll search results. The radar turns that into a glance — the five cards are already there while you keep chatting.
+Looking for a library, hitting an error, or exploring an unfamiliar area usually means: open a browser tab, invent keywords, scroll search results. Review the suggested queries and explore results directly in the sidebar.
 
 - **Passive by design**: it never modifies the conversation, adds no agent tools and injects nothing into the system prompt.
 - **Chinese-first copy**: the card body is one Chinese sentence (template-generated; optionally polished by a model and marked with an `AI` badge), with the original English description shown as dim secondary text.
-- **Explainable**: every card says where it came from — "because you hit `Max retries exceeded`" / "because you mentioned `crawler`".
+- **Explainable**: every card says where it came from — "because you mentioned `crawler`".
 - **Restrained**: it reads the last three user messages only, extracts at most five keywords and one error line, and never sends raw chat text anywhere.
 
 ## Install
@@ -55,9 +55,9 @@ Restart DSH (or enable it from the plugin manager) and a "GitHub 雷达" tab app
 
 ## Use
 
-1. Chat for a couple of turns — the "current signal" header shows the keywords and the error it picked up.
+1. Open a session and the radar panel, review the proposed queries and click **Confirm GitHub search**. Check the updated preview after changing keywords or settings.
 2. `↗ Open` loads the repository in the built-in browser tab; `⧉ Copy install` copies the install command; `Not interested` hides the repo for 30 days.
-3. `⟳` for a fresh batch, `⚙` for settings.
+3. Use `⟳` to refresh the preview or rotate results in automatic mode. Open settings with `⚙`.
 
 ## Settings
 
@@ -66,26 +66,29 @@ Restart DSH (or enable it from the plugin manager) and a "GitHub 雷达" tab app
 | GitHub read-only token | Optional. Anonymous search allows 10 requests/minute, with a token 30/minute |
 | AI summary | On by default. Rewrites English descriptions with the session's model; falls back to the template per card on failure |
 | Chinese projects only | Off by default. Filters by topic / Chinese description ratio, at the cost of recall |
-| Allow network | When off, only the local cache is shown |
+| Allow network | Turn off for local cache only. Stops searches, token tests, retries and model requests |
+| Confirm before searching | Enabled by default, including upgrades without this setting. The existing network switch is preserved. Turn off to automatically search recognized concepts. Unknown custom terms still require confirmation |
 | Languages | Multi-select; matching repositories score higher |
 | Min stars / cards | Defaults: 30 stars, 5 cards |
 | Proxy URL | Uses undici's `ProxyAgent`, e.g. `http://127.0.0.1:8080` |
 
 ## Data & privacy
 
-- Everything the plugin knows lives in `$DSH_HOME/plugin-data/dsh-github-radar/`: `cache.json` (last 40 batches), `feedback.json` (dismissed repos, clicks), `summaries.json` (model summaries), plus diagnostics (`boot.json`, `requests.jsonl`, `client-errors.jsonl`).
-- Only query strings go to `api.github.com`: no chat text, no code, no file paths, no session ids.
-- The optional AI summary sends the repository's public name/description/topics to the model already configured for the session — nothing from your conversation.
-- No telemetry, no analytics, no auto-update ping: apart from GitHub and (optionally) the session's model, nothing else is contacted.
-- Deleting that directory resets the plugin; nothing leaves the machine when you uninstall it.
+- Startup does not search the newest session. Once the panel is bound to a session, it reads up to three recent substantive user messages locally. Automatic queries use recognized terms, error categories and filters. Raw errors stay local. Unrecognized terms can be missed. Review custom terms carefully. Even a recognized technology name may be sensitive in your context.
+- Confirmed searches use only the previewed queries. Retries may repeat one of them. Automatic search can reduce the star floor if results are empty. Ordinary searches use at most three requests per refresh. Trending pages are counted separately. Disabling network cancels queued work but cannot retract requests already sent.
+- Optional summaries use the session model and public repository fields. Links opened by the user and messages submitted to the host are separate actions.
+- **Clear local data** in settings requires two clicks. It resets all sessions’ `cache.json` (up to 40 batches), `feedback.json` (clicks and dismissals), `summaries.json` and `signals.json` (session IDs, edited terms and pasted errors of up to 200 characters). Automatic mode may repopulate the cache on reopening.
+- Profile settings and diagnostics are retained. New diagnostic request logs omit session parameters. Older logs may contain session data. Disable the plugin and remove `$DSH_HOME/plugin-data/dsh-github-radar/` for a full local data reset. Clear the token separately in settings.
 
 ## Development
 
 ```bash
 pnpm install
 pnpm typecheck     # tsc --noEmit
-pnpm test          # vitest: 7 files / 111 tests
+pnpm test          # Vitest with simulated host tests
 pnpm build         # tsc -> dist/host/*.js
+node scripts/probe-client.mjs
+node scripts/probe-host.mjs --offline
 ```
 
 - The host half is TypeScript compiled into `dist/host/`. The client half, `client/client.js`, is a hand-written `__ModuleLoader__` module (it only requires `react`) and is not bundled.

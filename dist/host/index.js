@@ -15,7 +15,7 @@ import { RadarEngine } from './engine.js';
 import { GithubClient, createProxyDispatcher } from './github.js';
 import { summarizeCards } from './summarize.js';
 import { createStore, JsonFile, pluginDataDir, pruneFeedback } from './store.js';
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 export const name = 'dsh-github-radar';
 /** Services this plugin needs; every one is read defensively anyway. */
 export const inject = ['webServer', 'sessions', 'connection'];
@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS = {
     githubToken: '',
     proxyUrl: '',
     allowNetwork: true,
+    manualSearch: true,
 };
 // ---------------------------------------------------------------------------
 // Config schema (optional: a runtime without schemastery still works).
@@ -48,6 +49,7 @@ try {
         githubToken: Schema.string().default(''),
         proxyUrl: Schema.string().default(''),
         allowNetwork: Schema.boolean().default(true),
+        manualSearch: Schema.boolean().default(true),
     });
 }
 catch {
@@ -128,6 +130,7 @@ function clampSettings(input, base) {
         githubToken: merged.githubToken.trim(),
         proxyUrl: merged.proxyUrl.trim(),
         allowNetwork: merged.allowNetwork !== false,
+        manualSearch: merged.manualSearch !== false,
     };
 }
 function readSettings(config) {
@@ -142,6 +145,7 @@ function readSettings(config) {
         githubToken: asString(record.githubToken),
         proxyUrl: asString(record.proxyUrl),
         allowNetwork: asBoolean(record.allowNetwork, DEFAULT_SETTINGS.allowNetwork),
+        manualSearch: asBoolean(record.manualSearch, true),
     }, DEFAULT_SETTINGS);
 }
 // ---------------------------------------------------------------------------
@@ -246,7 +250,7 @@ function setup(ctx, config) {
     };
     // --- github client + engine --------------------------------------------
     const client = new GithubClient({ token: currentSettings().githubToken });
-    let proxyUrl = '';
+    let proxyUrl = currentSettings().proxyUrl;
     const engine = new RadarEngine({
         getEvents: (sessionId) => {
             const sessions = getService('sessions');
@@ -274,20 +278,15 @@ function setup(ctx, config) {
     });
     function makeL2() {
         return {
-            async run(cards, sessionId, onBatch) {
+            async run(cards, sessionId, onBatch, signal) {
                 const llm = getService('llm');
                 if (llm === undefined || typeof llm.stream !== 'function')
                     return;
                 const route = resolveModelRoute(sessionId);
                 const summaries = await store.summaries.read();
                 const keyOf = (fullName, description) => `${fullName}\u0000${description}\u0000zh-CN`;
-                // Keep the last reasoning on disk: "why is every card still template?"
-                // is otherwise invisible from outside the host process.
-                const trail = [];
-                const trailLog = (message) => {
-                    trail.push(message);
-                    log(message);
-                };
+                if (signal.aborted || !currentSettings().allowNetwork)
+                    return;
                 let fresh = {};
                 try {
                     fresh = await summarizeCards(cards.map(toPromptRepo), {
@@ -296,66 +295,59 @@ function setup(ctx, config) {
                         ...(route?.model === undefined ? {} : { model: route.model }),
                         cachedZh: (repo) => summaries.entries[keyOf(repo.fullName, repo.description)]?.zh,
                         onBatch,
-                        log: trailLog,
-                    });
-                }
-                catch (error) {
-                    trailLog(`AI 摘要异常：${describeError(error)}`);
-                }
-                try {
-                    const file = new JsonFile(`${pluginDataDir()}/l2.json`, () => ({ at: 0, sessionId: '', requested: 0, produced: 0, route: null, trail: [] }));
-                    await file.write({
-                        at: Date.now(),
-                        sessionId,
-                        requested: cards.length,
-                        produced: Object.keys(fresh).length,
-                        route: route ?? null,
-                        trail: trail.slice(-12),
+                        signal,
                     });
                 }
                 catch {
-                    /* diagnostics must never break a refresh */
+                    if (!signal.aborted)
+                        warn('AI 摘要生成失败');
+                    return;
                 }
-                // Only model answers are cached; the L1 template line is never stored,
-                // so a later refresh can still get a real summary.
-                const latest = await store.summaries.read();
-                const now = Date.now();
-                let dirty = false;
-                for (const card of cards) {
-                    const generated = fresh[card.fullName];
-                    if (generated === undefined || generated === '')
-                        continue;
-                    const key = keyOf(card.fullName, card.descriptionEn);
-                    if (latest.entries[key]?.zh === generated)
-                        continue;
-                    latest.entries[key] = { zh: generated, at: now };
-                    dirty = true;
-                }
-                if (dirty) {
-                    await store.summaries.write(latest);
-                    await store.pruneSummaries();
-                }
+                if (signal.aborted || !currentSettings().allowNetwork)
+                    return;
+                await store.summaries.update(latest => {
+                    if (signal.aborted)
+                        return;
+                    let dirty = false;
+                    for (const card of cards) {
+                        const zh = fresh[card.fullName];
+                        const key = keyOf(card.fullName, card.descriptionEn);
+                        if (!zh || latest.entries[key]?.zh === zh)
+                            continue;
+                        latest.entries[key] = { zh, at: Date.now() };
+                        dirty = true;
+                    }
+                    if (dirty)
+                        return latest;
+                });
+                await store.pruneSummaries();
             },
         };
     }
+    let settingsSaved = true;
+    let checks = new AbortController();
     /** Apply a settings patch: memory first, then the profile patch. */
     async function writeSettings(patch) {
         overrides = { ...overrides, ...patch };
+        checks.abort();
+        checks = new AbortController();
+        engine.invalidate();
+        client.setToken(currentSettings().githubToken);
+        settingsSaved = false;
         if (editor !== undefined) {
             try {
                 await editor.edit(patch);
+                settingsSaved = true;
             }
             catch (error) {
                 warn(`设置写入 profile 失败（下次启动会丢失）：${describeError(error)}`);
             }
         }
         const next = currentSettings();
-        client.setToken(next.githubToken);
         if (next.proxyUrl !== proxyUrl) {
             proxyUrl = next.proxyUrl;
             void applyProxy();
         }
-        engine.invalidate();
         return next;
     }
     async function applyProxy() {
@@ -567,28 +559,6 @@ function setup(ctx, config) {
         const value = raw.trim();
         return value === '' || value.length > 200 ? undefined : value;
     }
-    /**
-     * Newest session id.
-     *
-     * The panel asks for its own session, but a tab body can be mounted without
-     * one (an empty seat, a brand-new chat). Falling back to the newest session
-     * is far better than answering 400 and leaving the pane on skeletons.
-     */
-    function newestSessionId() {
-        const sessions = getService('sessions');
-        const list = typeof sessions?.list === 'function' ? sessions.list() : [];
-        let best;
-        for (const entry of list) {
-            const record = entry;
-            const id = typeof record?.id === 'string' ? record.id : '';
-            if (id === '')
-                continue;
-            const at = typeof record?.header?.createdAt === 'number' ? record.header.createdAt : 0;
-            if (best === undefined || at > best.at)
-                best = { id, at };
-        }
-        return best?.id;
-    }
     function route(kind, path, handler) {
         if (webServer === undefined || typeof webServer.register !== 'function') {
             warn(`webServer 不可用，跳过路由 ${path}`);
@@ -601,7 +571,7 @@ function setup(ctx, config) {
                 handler: (req, res) => {
                     const startedAt = Date.now();
                     const method = (req.method ?? 'GET').toUpperCase();
-                    const url = req.url ?? path;
+                    const url = path;
                     const record = (status, note) => {
                         logRequest({
                             at: startedAt,
@@ -624,7 +594,7 @@ function setup(ctx, config) {
                         .catch((error) => {
                         const message = describeError(error);
                         warn(`${path} 处理失败：${message}`);
-                        record(500, message);
+                        record(500, 'handler-error');
                         sendJson(res, 500, { error: message });
                     });
                 },
@@ -646,9 +616,11 @@ function setup(ctx, config) {
             languages: settings.languages,
             chineseOnly: settings.chineseOnly,
             githubToken: '',
+            persistenceWarning: !settingsSaved,
             hasToken: settings.githubToken !== '',
             proxyUrl: settings.proxyUrl,
             allowNetwork: settings.allowNetwork,
+            manualSearch: settings.manualSearch,
             aiReady: aiReady === true,
         };
     }
@@ -656,7 +628,7 @@ function setup(ctx, config) {
         return engine.get(sessionId);
     }
     route('exact', '/radar/state', async (req, res) => {
-        const sessionId = sessionIdOf(queryOf(req).get('sessionId')) ?? newestSessionId();
+        const sessionId = sessionIdOf(queryOf(req).get('sessionId'));
         if (sessionId === undefined) {
             sendJson(res, 400, { error: 'sessionId is required' });
             return;
@@ -669,13 +641,15 @@ function setup(ctx, config) {
     });
     route('exact', '/radar/refresh', async (req, res) => {
         const body = await readBody(req);
-        const sessionId = sessionIdOf(body.sessionId ?? queryOf(req).get('sessionId')) ?? newestSessionId();
+        const sessionId = sessionIdOf(body.sessionId ?? queryOf(req).get('sessionId'));
         if (sessionId === undefined) {
             sendJson(res, 400, { error: 'sessionId is required' });
             return;
         }
         const force = body.force === true;
-        const state = force ? await engine.refreshNow(sessionId) : await engine.refresh(sessionId);
+        const approved = Array.isArray(body.approved) && body.approved.every(q => typeof q === 'string')
+            ? body.approved : undefined;
+        const state = force ? await engine.refreshNow(sessionId, approved) : await engine.refresh(sessionId);
         sendJson(res, 200, { ...state, sessionId });
     });
     route('exact', '/radar/dismiss', async (req, res) => {
@@ -685,13 +659,11 @@ function setup(ctx, config) {
             sendJson(res, 400, { error: 'fullName is required' });
             return;
         }
-        const state = await engine.dismiss(fullName);
-        const sessionId = sessionIdOf(body.sessionId) ?? newestSessionId();
-        if (sessionId !== undefined) {
-            sendJson(res, 200, state ?? (await engine.get(sessionId)));
-            return;
-        }
-        sendJson(res, 200, state ?? { status: 'ready', cards: [] });
+        const sessionId = sessionIdOf(body.sessionId);
+        if (!sessionId)
+            return sendJson(res, 400, { error: 'sessionId is required' });
+        const state = await engine.dismiss(fullName, sessionId);
+        sendJson(res, 200, { ...state, sessionId });
     });
     route('exact', '/radar/click', async (req, res) => {
         const body = await readBody(req);
@@ -710,7 +682,7 @@ function setup(ctx, config) {
             return;
         }
         const body = await readBody(req);
-        const sessionId = sessionIdOf(body.sessionId) ?? newestSessionId();
+        const sessionId = sessionIdOf(body.sessionId);
         if (sessionId === undefined) {
             sendJson(res, 400, { error: 'sessionId is required' });
             return;
@@ -758,6 +730,8 @@ function setup(ctx, config) {
             patch.chineseOnly = body.chineseOnly;
         if (typeof body.enableAiSummary === 'boolean')
             patch.enableAiSummary = body.enableAiSummary;
+        if (typeof body.manualSearch === 'boolean')
+            patch.manualSearch = body.manualSearch;
         if (typeof body.allowNetwork === 'boolean')
             patch.allowNetwork = body.allowNetwork;
         if (typeof body.proxyUrl === 'string')
@@ -780,11 +754,7 @@ function setup(ctx, config) {
             mkdirSync(dir, { recursive: true });
             const record = {
                 at: Date.now(),
-                kind: typeof body.kind === 'string' ? body.kind.slice(0, 40) : 'unknown',
-                message: typeof body.message === 'string' ? body.message.slice(0, 600) : '',
-                stack: typeof body.stack === 'string' ? body.stack.slice(0, 4000) : '',
-                url: typeof body.url === 'string' ? body.url.slice(0, 300) : '',
-                agent: typeof body.agent === 'string' ? body.agent.slice(0, 200) : '',
+                kind: body.kind === 'render' ? 'render' : 'client',
             };
             const file = `${dir}/client-errors.jsonl`;
             appendFileSync(file, `${JSON.stringify(record)}\n`, 'utf8');
@@ -797,11 +767,25 @@ function setup(ctx, config) {
         }
         sendJson(res, 200, { ok: true });
     });
+    route('exact', '/radar/clear-data', async (req, res) => {
+        if (req.method !== 'POST' || (await readBody(req)).confirm !== true) {
+            return sendJson(res, 400, { error: 'confirmation required' });
+        }
+        client.clearPages();
+        const ok = await engine.clearLocalData();
+        sendJson(res, ok ? 200 : 500, { ok });
+    });
     route('exact', '/radar/token-check', async (req, res) => {
         const body = await readBody(req);
         const token = typeof body.token === 'string' ? body.token.trim() : '';
+        if (!currentSettings().allowNetwork) {
+            return sendJson(res, 200, { ok: false, message: '已关闭联网' });
+        }
         const candidate = new GithubClient({ token });
-        const result = await candidate.rateLimit();
+        const signal = checks.signal;
+        const result = await candidate.rateLimit(signal);
+        if (signal.aborted)
+            return sendJson(res, 200, { ok: false });
         sendJson(res, 200, { ok: result.ok === true, quota: result.quota ?? null, message: result.message ?? '' });
     });
     if (webServer === undefined)
@@ -818,6 +802,7 @@ function setup(ctx, config) {
                 }
             }
             cleanups.length = 0;
+            checks.abort();
             engine.dispose();
         });
     }
@@ -826,32 +811,6 @@ function setup(ctx, config) {
     }
     void applyProxy();
     void pruneFeedback(store);
-    // Warm the newest live session so the panel opens on cards instead of a
-    // skeleton. `refresh` still honours the debounce and the fresh-cache fast
-    // path, so this costs at most one real request per idle period.
-    void (async () => {
-        try {
-            const sessions = getService('sessions');
-            const list = typeof sessions?.list === 'function' ? sessions.list() : [];
-            let best;
-            for (const entry of list) {
-                const record = entry;
-                const id = typeof record?.id === 'string' ? record.id : '';
-                if (id === '')
-                    continue;
-                const at = typeof record?.header?.createdAt === 'number' ? record.header.createdAt : 0;
-                if (best === undefined || at > best.at)
-                    best = { id, at };
-            }
-            if (best === undefined)
-                return;
-            await engine.refresh(best.id, false);
-            log(`已预热最近会话的雷达数据（${best.id}）`);
-        }
-        catch (error) {
-            warn(`预热跳过：${describeError(error)}`);
-        }
-    })();
     // Record whether L2 can run in this host. Kept on disk so a support question
     // ("why are all cards template?") can be answered without opening the panel.
     void (async () => {

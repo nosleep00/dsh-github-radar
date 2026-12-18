@@ -178,6 +178,10 @@ const PACKAGE_PATTERNS = [
  * solves the problem. The category term (`retry`, `cors`, `encoding`) plus an
  * explicit package name, when the error quotes one, is what actually works.
  */
+/** Only fixed category labels may be sent from a free-form error line. */
+export function publicErrorTerms(text = '') {
+    return ERROR_CONCEPTS.filter(({ test }) => test.test(text)).flatMap(({ terms }) => terms).slice(0, 2);
+}
 export function errorQueries(errorText) {
     if (errorText === undefined || errorText.trim() === '')
         return [];
